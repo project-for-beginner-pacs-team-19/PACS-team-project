@@ -1,11 +1,5 @@
-import firebase_admin
+
 import streamlit as st
-@st.cache_resource
-def get_db():
-    if not firebase_admin._apps:  # 이미 초기화됐으면 다시 하지 않음
-        cred = firebase_admin.credentials.Certificate(dict(st.secrets["firebase_service_account"]))
-        firebase_admin.initialize_app(cred)
-    return firebase_admin.firestore.client()
 
 if "user" not in st.session_state:
     st.session_state.user = None

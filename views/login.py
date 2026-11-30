@@ -1,6 +1,8 @@
 import requests
 import streamlit as st
 import pathlib
+from service_modules.db import get_user_role
+
 css_path = pathlib.Path("css/login_css.css")
 st.html(f"<style>{css_path.read_text(encoding="utf-8")}</style>")
 
@@ -29,6 +31,7 @@ if submit:
                     "email": data["email"],
                     "id_token": data["idToken"],
                     "refresh_token": data["refreshToken"],
+                    "role": get_user_role(data["localId"])
                 }
                 st.session_state.user = user
                 st.rerun()
