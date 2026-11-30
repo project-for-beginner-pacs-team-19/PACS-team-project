@@ -8,7 +8,7 @@ def authenticate(email, pw):
     return {"uid": "dev", "email": email or "dev@local", "id_token": None}
 
 with st.container(key="login-box"):
-    st.title("PACS 로그인")
+    st.title("PACS 로그인", anchor=False)
     with st.form("login"):
         email = st.text_input("이메일")
         pw = st.text_input("비밀번호", type="password")

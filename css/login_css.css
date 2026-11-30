@@ -1,3 +1,19 @@
-.st-key-login-box h1{
+header[data-testid="stHeader"] {
+    display: none;
+}
+
+.stMain{
+    justify-content: center;
+}
+
+.st-key-login-box {
+    align-items: center;
+}
+
+.st-key-login-box h1 {
     text-align: center;
+}
+
+.st-key-login-box [data-testid="stLayoutWrapper"] {
+    width: 300px;
 }
