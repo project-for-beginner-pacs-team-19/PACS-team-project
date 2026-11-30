@@ -1,6 +1,0 @@
-name: PACS_venv
-channels:
-  - conda-forge
-dependencies:
-  - python=3.13.9
-  - streamlit

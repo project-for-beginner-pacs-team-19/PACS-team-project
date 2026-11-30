@@ -20,7 +20,7 @@ if submit:
                 url="https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword",
                 params={"key": st.secrets["firebase"]["api_key"]},
                 json={"email": email, "password": pw, "returnSecureToken": True},
-                timeout=10,
+                timeout=10
             )
             if res.status_code == 200:
                 data = res.json()
