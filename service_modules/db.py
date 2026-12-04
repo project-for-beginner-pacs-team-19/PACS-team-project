@@ -24,3 +24,21 @@ def get_user(uid):
     if not doc.exists:
         return None
     return {"uid": doc.id, **(doc.to_dict() or {})}
+
+def get_patient(uid):
+    doc = get_db().collection("patients").document(uid).get()
+    if not doc.exists:
+        return None
+    return {"uid": doc.id, **(doc.to_dict() or {})}
+
+def get_studies(uid):
+    doc = get_db().collection("studies").document(uid).get()
+    if not doc.exists:
+        return None
+    return {"uid": doc.id, **(doc.to_dict() or {})}
+
+def get_series(uid):
+    doc = get_db().collection("series").document(uid).get()
+    if not doc.exists:
+        return None
+    return {"uid": doc.id, **(doc.to_dict() or {})}
