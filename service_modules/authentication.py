@@ -17,6 +17,7 @@ import streamlit as st
 from firebase_admin import auth
 from firebase_admin import exceptions as firebase_exceptions
 from google.api_core import exceptions as google_exceptions
+from service_modules.audit import log_login
 from service_modules.db import get_user, init_firebase
 
 logger = logging.getLogger(__name__)
@@ -96,6 +97,7 @@ def sign_in(email, password):
             timeout=10,
         )
     except requests.RequestException:
+        log_login(email, False, reason="NETWORK")
         raise AuthError("NETWORK")
 
     if res.status_code != 200:
@@ -104,16 +106,20 @@ def sign_in(email, password):
         if code == "UNKNOWN":
             # API 키 오류 같은 설정 문제. 비밀번호나 토큰은 기록하지 않는다.
             logger.warning("sign-in failed: status=%s code=%s", res.status_code, firebase_code)
+        log_login(email, False, reason=firebase_code or code)
         raise AuthError(code)
 
     data = res.json()
     try:
         profile = get_user(data["localId"])
     except (google_exceptions.GoogleAPICallError, google_exceptions.RetryError):
+        log_login(email, False, uid=data["localId"], reason="PROFILE_READ_FAILED")
         raise AuthError("UNKNOWN")
     if profile is None:
+        log_login(email, False, uid=data["localId"], reason="NO_PROFILE")
         raise AuthError("NO_PROFILE")
 
+    log_login(data["email"], True, uid=data["localId"])
     now = time.time()
     return {
         "uid": data["localId"],

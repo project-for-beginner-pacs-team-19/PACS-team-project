@@ -2,7 +2,7 @@ import pathlib
 import streamlit as st
 from service_modules.authentication import AuthError, sign_in
 
-css_path = pathlib.Path(__file__).resolve().parent.parent / "css" / "login_css.css"
+css_path = pathlib.Path(__file__).resolve().parent.parent / "css" / "login.css"
 css = css_path.read_text(encoding="utf-8")
 st.html(f"<style>{css}</style>")
 
