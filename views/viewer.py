@@ -3,17 +3,63 @@ import streamlit as st
 import pydicom
 import numpy as np
 import hashlib
+import io
 
 from PIL import Image
 from pydicom.pixels import apply_modality_lut
 from pydicom.data import get_testdata_file
 
 
-st.title("PACS 의료 영상 뷰어", anchor=False)
+# 전체 화면 사용
+st.set_page_config(layout="wide")
+
+
+# 뷰어 전용 디자인
+st.markdown("""
+<style>
+
+.block-container {
+    max-width: 100%;
+    padding-top: 2rem;
+    padding-left: 2rem;
+    padding-right: 2rem;
+}
+
+.pacs-header {
+    background-color: #202631;
+    border: 1px solid #374151;
+    border-radius: 10px;
+    padding: 18px 24px;
+    margin-bottom: 20px;
+}
+
+.pacs-title {
+    color: #f1f5f9;
+    font-size: 28px;
+    font-weight: bold;
+}
+
+.pacs-subtitle {
+    color: #94a3b8;
+    font-size: 13px;
+}
+
+</style>
+
+<div class="pacs-header">
+    <div class="pacs-title">
+        PACS Medical Viewer
+    </div>
+    <div class="pacs-subtitle">
+        교육용 의료 영상 조회 및 처리 시스템
+    </div>
+</div>
+""", unsafe_allow_html=True)
 
 
 # 영상 표시 범위 조절
 def window_image(image, width, level):
+
     low = level - width / 2
     high = level + width / 2
 
@@ -25,6 +71,7 @@ def window_image(image, width, level):
 
 # 확대, 축소 및 이동
 def transform_image(image, zoom, pan_x, pan_y):
+
     img = Image.fromarray(image)
 
     canvas_size = 512
@@ -56,47 +103,105 @@ def transform_image(image, zoom, pan_x, pan_y):
     return canvas
 
 
-# 로컬 파일 불러오기
-def load_local_dicom():
+# 이전 및 다음 영상 이동
+def move_image(key, direction, total):
 
-    uploaded_file = st.file_uploader(
-        "DICOM 파일 선택",
-        type=["dcm", "dicom"]
+    current = st.session_state.get(key, 0)
+
+    st.session_state[key] = max(
+        0,
+        min(current + direction, total - 1)
     )
 
-    if uploaded_file is None:
-        st.info("의료 영상 파일을 선택해주세요.")
+
+# 영상 선택 및 이동
+def select_image(labels, key):
+
+    total = len(labels)
+
+    if total == 0:
+        st.info("등록된 영상이 없습니다.")
         st.stop()
+
+    if (
+        key not in st.session_state
+        or st.session_state[key] >= total
+    ):
+        st.session_state[key] = 0
+
+    index = st.selectbox(
+        "영상 선택",
+        list(range(total)),
+        format_func=lambda i: labels[i],
+        key=key
+    )
+
+    return index
+
+
+# 로컬 DICOM 파일 불러오기
+def load_local_dicom():
+
+    uploaded_files = st.file_uploader(
+        "DICOM 파일 선택",
+        type=["dcm", "dicom"],
+        accept_multiple_files=True
+    )
+
+    if not uploaded_files:
+        st.info("DICOM 파일을 선택해주세요.")
+        st.stop()
+
+    labels = [
+        file.name
+        for file in uploaded_files
+    ]
+
+    # 파일 목록이 변경되면 영상 선택 상태도 변경
+    group_hash = hashlib.sha256()
+
+    for file in uploaded_files:
+        group_hash.update(file.name.encode())
+        group_hash.update(
+            hashlib.sha256(file.getvalue()).digest()
+        )
+
+    key = "local_" + group_hash.hexdigest()
+
+    index = select_image(labels, key)
+
+    uploaded_file = uploaded_files[index]
 
     data = uploaded_file.getvalue()
 
-    ds = pydicom.dcmread(uploaded_file)
+    ds = pydicom.dcmread(io.BytesIO(data))
 
     file_id = (
         "local",
         hashlib.sha256(data).hexdigest()
     )
 
-    return ds, file_id
+    return ds, file_id, index, len(labels), key
 
 
 # 테스트용 PACS 저장소
 def load_test_dicom():
 
-    st.subheader("환자 및 검사 조회")
-
-    st.caption(
-        "가상 데이터를 사용하는 테스트 모드입니다."
-    )
+    st.caption("가상 환자 데이터를 사용합니다.")
 
     patients = {
         "P001": {
             "name": "테스트 환자 A",
-            "studies": ["CT 검사 01", "CT 검사 02"]
+            "studies": [
+                "CT 검사 01",
+                "CT 검사 02"
+            ]
         },
         "P002": {
             "name": "테스트 환자 B",
-            "studies": ["CT 검사 03"]
+            "studies": [
+                "CT 검사 03"
+            ]
         }
     }
 
@@ -115,36 +220,36 @@ def load_test_dicom():
         st.warning("검색 결과가 없습니다.")
         st.stop()
 
-    col1, col2, col3, col4 = st.columns(4)
+    patient = st.selectbox(
+        "환자 선택",
+        filtered,
+        format_func=lambda x:
+            f"{x} - {patients[x]['name']}"
+    )
 
-    with col1:
-        patient = st.selectbox(
-            "환자 선택",
-            filtered,
-            format_func=lambda x:
-                f"{x} - {patients[x]['name']}"
-        )
+    study = st.selectbox(
+        "검사 선택",
+        patients[patient]["studies"],
+        key=f"test_study_{patient}"
+    )
 
-    with col2:
-        study = st.selectbox(
-            "검사 선택",
-            patients[patient]["studies"],
-            key=f"test_study_{patient}"
-        )
+    series = st.selectbox(
+        "시리즈 선택",
+        ["Series 1", "Series 2"],
+        key=f"test_series_{patient}_{study}"
+    )
 
-    with col3:
-        series = st.selectbox(
-            "시리즈 선택",
-            ["Series 1", "Series 2"],
-            key=f"test_series_{patient}_{study}"
-        )
+    labels = [
+        "Image 1",
+        "Image 2",
+        "Image 3"
+    ]
 
-    with col4:
-        instance = st.selectbox(
-            "영상 선택",
-            ["Image 1", "Image 2", "Image 3"],
-            key=f"test_instance_{patient}_{study}_{series}"
-        )
+    key = (
+        f"test_image_{patient}_{study}_{series}"
+    )
+
+    index = select_image(labels, key)
 
     ds = pydicom.dcmread(
         get_testdata_file("CT_small.dcm")
@@ -155,36 +260,38 @@ def load_test_dicom():
         patient,
         study,
         series,
-        instance
+        index
     )
 
-    st.success("테스트 영상을 불러왔습니다.")
+    st.success("테스트 영상 로드 완료")
 
-    return ds, file_id
+    return ds, file_id, index, len(labels), key
 
 
-# 실제 PACS 저장소 불러오기
+# 실제 PACS 저장소
 def load_pacs_dicom():
 
-    # Firebase 설정 확인
+    # 저장소 설정 확인
     try:
-        storage_root = st.secrets["storage"]["dicom_root"]
+        storage = st.secrets["storage"]
+        storage["dicom_root"]
 
     except (KeyError, FileNotFoundError):
+
         st.warning(
             "PACS 저장소 설정이 없습니다. "
             "팀원에게 개발용 Firebase 설정을 받아주세요."
         )
+
         st.stop()
 
+    # 로그인 및 사용자 권한 확인
     from service_modules.authentication import require_role
 
-    # 로그인 및 사용자 권한 확인
     require_role("doctor", "user")
 
-    # 팀의 환자별 접근 권한 정책 확정 전에는
-    # 실제 저장소 조회를 기본적으로 비활성화
-    if not st.secrets["storage"].get(
+    # 비식별화된 개발용 저장소에서만 테스트
+    if not storage.get(
         "enable_viewer_test_access", False
     ):
         st.warning(
@@ -200,18 +307,14 @@ def load_pacs_dicom():
         read_dicom
     )
 
-    st.subheader("환자 및 검사 조회")
+    st.caption("개발용 PACS 저장소 조회")
 
-    st.caption("비식별화된 개발용 저장소 조회 모드")
-
-    # 환자 목록 조회
     patients = list_patients()
 
     if not patients:
         st.info("등록된 환자가 없습니다.")
         st.stop()
 
-    # 환자 검색
     search = st.text_input(
         "환자 이름 또는 ID 검색",
         key="pacs_search"
@@ -236,21 +339,17 @@ def load_pacs_dicom():
         for patient in filtered
     }
 
-    col1, col2, col3, col4 = st.columns(4)
+    patient_key = st.selectbox(
+        "환자 선택",
+        list(patient_map.keys()),
+        format_func=lambda key: (
+            f"{patient_map[key].get('patient_id', '')}"
+            f" - {patient_map[key].get('name', '')}"
+        ),
+        key="pacs_patient"
+    )
 
-    # 환자 선택
-    with col1:
-        patient_key = st.selectbox(
-            "환자 선택",
-            list(patient_map.keys()),
-            format_func=lambda key: (
-                f"{patient_map[key].get('patient_id', '')}"
-                f" - {patient_map[key].get('name', '')}"
-            ),
-            key="pacs_patient"
-        )
-
-    # 검사 목록 조회
+    # 검사 목록
     studies = list_studies(patient_key)
 
     if not studies:
@@ -262,19 +361,17 @@ def load_pacs_dicom():
         for study in studies
     }
 
-    # 검사 선택
-    with col2:
-        study_uid = st.selectbox(
-            "검사 선택",
-            list(study_map.keys()),
-            format_func=lambda key: (
-                f"{study_map[key].get('study_date', '')} "
-                f"{study_map[key].get('description') or '검사'}"
-            ),
-            key=f"pacs_study_{patient_key}"
-        )
+    study_uid = st.selectbox(
+        "검사 선택",
+        list(study_map.keys()),
+        format_func=lambda key: (
+            f"{study_map[key].get('study_date', '')} "
+            f"{study_map[key].get('description') or '검사'}"
+        ),
+        key=f"pacs_study_{patient_key}"
+    )
 
-    # 시리즈 목록 조회
+    # 시리즈 목록
     series_list = list_series(study_uid)
 
     if not series_list:
@@ -286,101 +383,129 @@ def load_pacs_dicom():
         for series in series_list
     }
 
-    # 시리즈 선택
-    with col3:
-        series_uid = st.selectbox(
-            "시리즈 선택",
-            list(series_map.keys()),
-            format_func=lambda key: (
-                f"Series "
-                f"{series_map[key].get('series_number')} "
-                f"{series_map[key].get('modality', '')}"
-            ),
-            key=f"pacs_series_{study_uid}"
-        )
+    series_uid = st.selectbox(
+        "시리즈 선택",
+        list(series_map.keys()),
+        format_func=lambda key: (
+            f"Series "
+            f"{series_map[key].get('series_number')} "
+            f"{series_map[key].get('modality', '')}"
+        ),
+        key=f"pacs_series_{study_uid}"
+    )
 
-    # 개별 영상 목록 조회
+    # 개별 영상 목록
     instances = list_instances(series_uid)
 
     if not instances:
         st.info("등록된 영상이 없습니다.")
         st.stop()
 
-    instance_map = {
-        instance["sop_uid"]: instance
-        for instance in instances
-    }
+    labels = [
+        f"Image {item.get('instance_number')} "
+        f"- {item.get('original_filename', '')}"
+        for item in instances
+    ]
 
-    # 영상 선택
-    with col4:
-        sop_uid = st.selectbox(
-            "영상 선택",
-            list(instance_map.keys()),
-            format_func=lambda key: (
-                f"Image "
-                f"{instance_map[key].get('instance_number')} "
-                f"- {instance_map[key].get('original_filename', '')}"
-            ),
-            key=f"pacs_instance_{series_uid}"
-        )
+    # 영상 목록에 따라 고유한 선택 키 생성
+    instance_ids = "|".join(
+        item["sop_uid"] for item in instances
+    )
 
-    # 서버에 저장된 DICOM 파일 읽기
+    group_id = hashlib.sha256(
+        instance_ids.encode()
+    ).hexdigest()
+
+    key = f"pacs_image_{series_uid}_{group_id}"
+
+    index = select_image(labels, key)
+
+    sop_uid = instances[index]["sop_uid"]
+
     ds = read_dicom(sop_uid)
 
     file_id = ("pacs", sop_uid)
 
-    st.success("PACS 저장소에서 영상을 불러왔습니다.")
+    st.success("PACS 영상 로드 완료")
 
-    return ds, file_id
+    return ds, file_id, index, len(labels), key
 
 
-# 영상 불러오기 방식 선택
-source = st.radio(
-    "영상 불러오기 방식",
-    [
-        "로컬 파일",
-        "PACS 저장소 (테스트)",
-        "PACS 저장소 (실제)"
-    ],
-    horizontal=True
+# 화면을 3개의 영역으로 분리
+left_panel, center_panel, right_panel = st.columns(
+    [1.1, 3.2, 1.1],
+    gap="medium"
 )
 
 
-# 선택한 방식에 따라 DICOM 읽기
-try:
+# 왼쪽 패널: 환자 및 검사 선택
+with left_panel:
 
-    if source == "로컬 파일":
-        ds, file_id = load_local_dicom()
+    st.subheader("환자 및 검사")
 
-    elif source == "PACS 저장소 (테스트)":
-        ds, file_id = load_test_dicom()
+    st.divider()
 
-    else:
-        ds, file_id = load_pacs_dicom()
+    source = st.radio(
+        "영상 불러오기 방식",
+        [
+            "로컬 파일",
+            "PACS 저장소 (테스트)",
+            "PACS 저장소 (실제)"
+        ]
+    )
 
-    raw = ds.pixel_array
+    st.divider()
 
-    if raw.ndim != 2 or ds.get("SamplesPerPixel", 1) != 1:
-        st.error("단일 프레임 흑백 영상만 지원합니다.")
+    try:
+
+        if source == "로컬 파일":
+
+            ds, file_id, index, total, image_key = (
+                load_local_dicom()
+            )
+
+        elif source == "PACS 저장소 (테스트)":
+
+            ds, file_id, index, total, image_key = (
+                load_test_dicom()
+            )
+
+        else:
+
+            ds, file_id, index, total, image_key = (
+                load_pacs_dicom()
+            )
+
+        raw = ds.pixel_array
+
+        if (
+            raw.ndim != 2
+            or ds.get("SamplesPerPixel", 1) != 1
+        ):
+            st.error(
+                "단일 프레임 흑백 영상만 지원합니다."
+            )
+            st.stop()
+
+        image = apply_modality_lut(
+            raw, ds
+        ).astype(np.float32)
+
+    except FileNotFoundError:
+
+        st.error("DICOM 파일을 찾을 수 없습니다.")
         st.stop()
 
-    image = apply_modality_lut(
-        raw, ds
-    ).astype(np.float32)
+    except Exception:
 
-except FileNotFoundError:
-    st.error("DICOM 파일을 찾을 수 없습니다.")
-    st.stop()
-
-except Exception:
-    st.error(
-        "영상을 불러오지 못했습니다. "
-        "파일 형식, 저장소 설정 및 연결 상태를 확인해주세요."
-    )
-    st.stop()
+        st.error(
+            "영상을 불러오지 못했습니다. "
+            "파일 형식과 연결 상태를 확인해주세요."
+        )
+        st.stop()
 
 
-# 기본 Window Width / Level
+# 기본 Window Width / Level 계산
 min_val = float(np.min(image))
 max_val = float(np.max(image))
 
@@ -404,7 +529,7 @@ if mono1:
     original = 255 - original
 
 
-# 영상 조작 기본 설정
+# 영상 조작 기본값
 defaults = {
     "zoom": 1.0,
     "pan_x": 0,
@@ -426,6 +551,7 @@ if (
         for key in defaults
     )
 ):
+
     st.session_state.viewer_file = file_id
 
     for key, value in defaults.items():
@@ -434,21 +560,17 @@ if (
 
 # 화면 초기화
 def reset_viewer():
+
     for key, value in defaults.items():
         st.session_state[key] = value
 
 
-st.divider()
-
-
-# 화면 구성
-tools, display = st.columns([1, 3])
-
-
-# 영상 조작 도구
-with tools:
+# 오른쪽 패널: 영상 조작
+with right_panel:
 
     st.subheader("영상 조작")
+
+    st.divider()
 
     st.button(
         "화면 초기화",
@@ -490,7 +612,7 @@ with tools:
 
     st.divider()
 
-    st.subheader("Window 설정")
+    st.markdown("**Window 설정**")
 
     ww = st.number_input(
         "Window Width",
@@ -505,6 +627,8 @@ with tools:
         key="wl"
     )
 
+    st.divider()
+
     rotation = st.selectbox(
         "회전",
         [0, 90, 180, 270],
@@ -517,7 +641,7 @@ with tools:
     )
 
 
-# Window Width / Level 적용
+# 영상 처리
 processed = window_image(
     image,
     ww,
@@ -530,7 +654,7 @@ if mono1:
 processed = processed.astype(np.float32)
 
 
-# 밝기 및 대비 적용
+# 밝기 및 대비
 processed = (
     (processed - 127.5) * contrast
     + 127.5
@@ -544,19 +668,19 @@ processed = np.clip(
 ).astype(np.uint8)
 
 
-# 회전 적용
+# 회전
 processed = np.rot90(
     processed,
     k=rotation // 90
 )
 
 
-# 흑백 반전 적용
+# 흑백 반전
 if invert:
     processed = 255 - processed
 
 
-# 확대, 축소 및 이동 적용
+# 확대, 축소 및 이동
 processed_view = transform_image(
     processed,
     zoom,
@@ -574,14 +698,17 @@ original_view = transform_image(
 )
 
 
-# 원본 및 조작 결과 표시
-with display:
+# 중앙 패널: 의료 영상 표시
+with center_panel:
 
-    st.subheader("의료 영상")
+    st.subheader("의료 영상 비교")
 
-    left, right = st.columns(2)
+    st.divider()
 
-    with left:
+    original_col, processed_col = st.columns(2)
+
+    with original_col:
+
         st.markdown("**원본 영상**")
 
         st.image(
@@ -589,7 +716,8 @@ with display:
             use_container_width=True
         )
 
-    with right:
+    with processed_col:
+
         st.markdown("**조작 결과**")
 
         st.image(
@@ -599,21 +727,58 @@ with display:
 
     st.divider()
 
+    # 이전 및 다음 영상 이동
+    prev_col, count_col, next_col = st.columns(
+        [1, 1, 1]
+    )
+
+    with prev_col:
+
+        st.button(
+            "◀ 이전 영상",
+            on_click=move_image,
+            args=(image_key, -1, total),
+            disabled=(index == 0),
+            use_container_width=True
+        )
+
+    with count_col:
+
+        st.markdown(
+            f"<div style='text-align:center;"
+            f"font-size:20px;'>"
+            f"{index + 1} / {total}</div>",
+            unsafe_allow_html=True
+        )
+
+    with next_col:
+
+        st.button(
+            "다음 영상 ▶",
+            on_click=move_image,
+            args=(image_key, 1, total),
+            disabled=(index == total - 1),
+            use_container_width=True
+        )
+
+    st.divider()
+
+    # 영상 정보
     st.subheader("영상 정보")
 
-    col1, col2, col3 = st.columns(3)
+    info1, info2, info3 = st.columns(3)
 
-    col1.metric(
+    info1.metric(
         "촬영 종류",
         ds.get("Modality", "Unknown")
     )
 
-    col2.metric(
+    info2.metric(
         "영상 너비",
         ds.get("Columns", 0)
     )
 
-    col3.metric(
+    info3.metric(
         "영상 높이",
         ds.get("Rows", 0)
     )
