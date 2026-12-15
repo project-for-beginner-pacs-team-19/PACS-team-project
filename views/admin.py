@@ -28,24 +28,12 @@ st.html(f"<style>{css}</style>")
 
 Session.require_admin()
 me = Session.actor()
-st.title("관리자페이지", anchor=False)
-st.button("logout", on_click= Session.sign_out)
 
 # ================================================================ 화면
 # 왼쪽: 작업 종류 선택 / 가운데: 기능 버튼과 입력 / 오른쪽: 조회 결과
 
-TASKS = {
-    "사용자 관리": ["사용자 조회", "계정 생성"],
-    "로그": ["관리자 작업 로그", "로그인 기록"],
-    "DICOM": ["업로드 내역"],
-    "판독": ["판독 현황"],
-}
+# 검색 select box에서 사용하는 조회 log개수 상수
 LOG_LIMITS = [50, 100, 300, 1000]
-
-st.session_state.setdefault("admin_action", {task: actions[0] for task, actions in TASKS.items()})
-st.session_state.setdefault("admin_result", None)
-st.session_state.setdefault("admin_nonce", 0)  # 작업 성공 후 입력 위젯을 비우기 위한 키 접미사
-st.session_state.setdefault("admin_prev_task", None)  # 작업 종류가 바뀌었는지 알기 위한 직전 선택
 
 def _select_action(task, action):
     st.session_state.admin_action[task] = action
@@ -223,6 +211,15 @@ def view_reading_status(middle, right):
             st.dataframe(rows, hide_index=True, width="stretch", key=table_key,
                          on_select="rerun", selection_mode="single-row")
 
+#화면구성은 TASK key와 TASK value에 따라 달라지며
+#TASK value에 따라 호출되는 view 함수는 VIEWS가 저장한다
+
+TASKS = {
+    "사용자 관리": ["사용자 조회", "계정 생성"],
+    "로그": ["관리자 작업 로그", "로그인 기록"],
+    "DICOM": ["업로드 내역"],
+    "판독": ["판독 현황"],
+}
 
 VIEWS = {
     "사용자 조회": view_user_list,
@@ -233,20 +230,28 @@ VIEWS = {
     "판독 현황": view_reading_status,
 }
 
-# ---------------------------------------------------------------- 배치
+# 주요 레이아웃 변수의 초기화
+st.session_state.setdefault("admin_action", {task: actions[0] for task, actions in TASKS.items()})
+st.session_state.setdefault("admin_result", None)
+st.session_state.setdefault("admin_nonce", 0)  # 작업 성공 후 입력 위젯을 비우기 위한 키 접미사
+st.session_state.setdefault("admin_prev_task", list(TASKS.keys())[0])  # 작업 종류가 바뀌었는지 알기 위한 직전 선택
+action = st.session_state.admin_action[st.session_state.admin_prev_task]
 
+# 페이지 배치
+st.title("관리자페이지", anchor=False)
 left, middle, right = st.columns([1, 2, 4], gap="medium")
 
 with left:
-    task = st.radio("작업 종류", list(TASKS), key="admin_task")
-    if task != st.session_state.admin_prev_task:  # 작업 종류를 바꾸면 이전 작업 결과 메시지를 지운다
+    st.button("logout", on_click=Session.sign_out)
+    current_task = st.radio("작업 종류", list(TASKS), key="admin_task")
+    if current_task != st.session_state.admin_prev_task:  # 작업 종류를 바꾸면 이전 작업 결과 메시지를 지운다
         st.session_state.admin_result = None
-        st.session_state.admin_prev_task = task
+        st.session_state.admin_prev_task = current_task
+        action = st.session_state.admin_action[current_task]
 
-action = st.session_state.admin_action.setdefault(task, TASKS[task][0])  # 새로 추가된 작업 종류 대비
 with middle:
-    for name in TASKS[task]:
-        st.button(name, key=f"action_{name}", on_click=_select_action, args=(task, name),
+    for name in TASKS[current_task]:
+        st.button(name, key=f"action_{name}", on_click=_select_action, args=(current_task, name),
                   type="primary" if name == action else "secondary", width="stretch")
     st.divider()
 
