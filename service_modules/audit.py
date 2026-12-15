@@ -8,53 +8,47 @@ login_logs : 로그인 성공/실패 기록
 
 import logging
 
-from firebase_admin import firestore
 from google.api_core import exceptions as google_exceptions
 
-from service_modules.db import get_db
+from service_modules import db
 
 logger = logging.getLogger(__name__)
 
-ADMIN_LOGS = "admin_logs"
-LOGIN_LOGS = "login_logs"
+ADMIN_LOGS = db.ADMIN_LOGS
+LOGIN_LOGS = db.LOGIN_LOGS
 
 MAX_EMAIL_LENGTH = 254
 
-
-def _write(collection, data):
-    try:
-        get_db().collection(collection).add({**data, "at": firestore.SERVER_TIMESTAMP})
-    except (google_exceptions.GoogleAPICallError, google_exceptions.RetryError):
-        logger.exception("failed to write %s", collection)
-
-
 def log_admin_action(actor, action, target_uid=None, target_email=None, detail=None):
-    """actor: 작업한 관리자의 세션(dict)."""
-    _write(ADMIN_LOGS, {
-        "actor_uid": actor["uid"],
-        "actor_email": actor["email"],
-        "action": action,
-        "target_uid": target_uid,
-        "target_email": target_email,
-        "detail": detail or {},
-    })
-
+    try:
+        """actor: 작업한 관리자의 Actor."""
+        db.add_admin_log({
+            "actor_uid": actor.uid,
+            "actor_email": actor.email,
+            "action": action,
+            "target_uid": target_uid,
+            "target_email": target_email,
+            "detail": detail or {},
+        })
+    except (google_exceptions.GoogleAPICallError, google_exceptions.RetryError):
+        logger.exception("failed to write admin log")
 
 def log_login(email, success, uid=None, reason=None):
-    """비밀번호는 절대 기록하지 않는다."""
-    _write(LOGIN_LOGS, {
-        "email": (email or "").strip()[:MAX_EMAIL_LENGTH],
-        "uid": uid,
-        "success": success,
-        "reason": reason,
-    })
+    try:
+        """비밀번호는 절대 기록하지 않는다."""
+        db.add_login_log({
+            "email": (email or "").strip()[:MAX_EMAIL_LENGTH],
+            "uid": uid,
+            "success": success,
+            "reason": reason,
+        })
+    except (google_exceptions.GoogleAPICallError, google_exceptions.RetryError):
+        logger.exception("failed to write login log")
 
+def list_admin_logs(limit=100):
+    """최근 로그부터 limit개를 반환한다. collection: ADMIN_LOGS 또는 LOGIN_LOGS"""
+    return db.list_logs(db.ADMIN_LOGS, limit)
 
-def list_logs(collection, limit=100):
-    """최근 로그부터 limit개를 반환한다."""
-    query = (
-        get_db().collection(collection)
-        .order_by("at", direction=firestore.Query.DESCENDING)
-        .limit(limit)
-    )
-    return [{"id": doc.id, **(doc.to_dict() or {})} for doc in query.stream()]
+def list_login_logs(limit=100):
+    """최근 로그부터 limit개를 반환한다. collection: ADMIN_LOGS 또는 LOGIN_LOGS"""
+    return db.list_logs(db.LOGIN_LOGS, limit)
