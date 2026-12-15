@@ -4,3 +4,6 @@
 .venv/
 .streamlit/secrets.toml
 storage/
+__pycache__/
+*.pyc
+Term_Project.pdf
