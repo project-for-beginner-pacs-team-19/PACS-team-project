@@ -1,24 +1,20 @@
 import pathlib
 import streamlit as st
-from service_modules.audit import get_admin_logs, get_login_logs
 from service_modules.session import Session
-from service_modules.dicom_store import get_recent_studies
-from service_modules.reading import (
-    COMPLETED,
-    READING,
-    STATUS_NAMES,
-    WAITING,
-    do_force_release,
-    get_reading_studies,
-    get_status_history,
-)
-from service_modules.user_admin import (
+from service_modules.reading import COMPLETED, READING, STATUS_NAMES, WAITING
+from service_modules.admin_logic import (
     MIN_PASSWORD_LENGTH,
     ROLES,
     create_user,
     delete_user,
     set_disabled,
+    do_force_release,
+    get_admin_logs,
+    get_login_logs,
     get_manageable_users,
+    get_reading_studies,
+    get_recent_studies,
+    get_status_history,
     get_users,
 )
 

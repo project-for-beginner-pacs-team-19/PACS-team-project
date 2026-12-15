@@ -19,14 +19,10 @@
 
 import hashlib
 import json
-import logging
 
 from google.api_core import exceptions as google_exceptions
 
 from service_modules import db
-from service_modules.session import Session
-
-logger = logging.getLogger(__name__)
 
 WAITING = "waiting"
 READING = "reading"
@@ -381,81 +377,3 @@ def list_revisions(study_uid):
 
 def list_processing(study_uid):
     return _sorted_by_time(db.list_processing_logs(study_uid))
-
-
-# ---------------------------------------------------------------- 관리자 화면용 조회·변경
-# 조회 함수: 화면에 바로 넣을 수 있는 행(dict) 목록을 반환. 불러오기에 실패하면 None.
-# 변경 함수: 실행 직전에 관리자 권한을 Firebase에 즉시 다시 확인(force=True)하고,
-#           {"ok": bool, "message": str} 를 반환한다.
-
-def get_reading_studies(limit=50, statuses=None, query=""):
-    """검사별 판독 상태 행. statuses: [WAITING, READING, COMPLETED] 중 고른 상태만 (None이면 전체)."""
-    try:
-        studies = db.list_recent_studies(limit)
-    except Exception:
-        logger.exception("admin page: failed to load studies")
-        return None
-
-    rows = []
-    for s in studies:
-        status = status_of(s)
-        if statuses and status not in statuses:
-            continue
-
-        started_at = None
-        if status == READING and s.get("read_started_at") is not None:
-            started_at = s["read_started_at"].astimezone()
-        completed_at = None
-        if status == COMPLETED and s.get("read_completed_at") is not None:
-            completed_at = s["read_completed_at"].astimezone()
-
-        row = {
-            "판독 상태": STATUS_NAMES[status],
-            "판독의": s.get("reader_email") or "",
-            "판독 시작": started_at,
-            "판독 완료": completed_at,
-            "환자 ID": s.get("patient_id", ""),
-            "환자명": s.get("patient_name", ""),
-            "검사일": s.get("study_date", ""),
-            "모달리티": ", ".join(s.get("modalities", [])),
-            "설명": s.get("description", ""),
-            "UID": s["study_uid"],
-        }
-        row_text = " ".join(str(v) for v in row.values()).lower()
-        if query and query.lower() not in row_text:
-            continue
-        rows.append(row)
-    return rows
-
-
-def get_status_history(study_uid):
-    try:
-        history = list_status_history(study_uid)
-    except Exception:
-        logger.exception("admin page: failed to load status history")
-        return None
-
-    rows = []
-    for h in history:
-        at = h.get("at")
-        if at is not None:
-            at = at.astimezone()
-
-        rows.append({
-            "시각": at,
-            "작업": ACTION_NAMES.get(h.get("action"), h.get("action")),
-            "상태": STATUS_NAMES.get(h.get("to_status"), h.get("to_status") or ""),
-            "실행자": h.get("actor_email") or "",
-            "사유": h.get("reason") or "",
-        })
-    return rows
-
-
-def do_force_release(study_uid, reason):
-    Session.require_admin(force=True)
-    actor = Session.actor()
-    try:
-        force_release(study_uid, actor, reason)
-    except ReadingError as e:
-        return {"ok": False, "message": e.message}
-    return {"ok": True, "message": "판독 잠금을 해제했습니다. 검사가 판독 대기로 돌아갔습니다."}

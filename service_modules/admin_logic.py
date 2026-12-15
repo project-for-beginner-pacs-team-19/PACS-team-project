@@ -13,8 +13,9 @@ from firebase_admin import auth
 from firebase_admin import exceptions as firebase_exceptions
 from google.api_core import exceptions as google_exceptions
 
+from service_modules import db, reading
 from service_modules.audit import log_admin_action
-from service_modules import db
+from service_modules.dicom_store import list_recent_studies
 from service_modules.session import Session
 
 logger = logging.getLogger(__name__)
@@ -196,3 +197,185 @@ def get_manageable_users(actor):
         logger.exception("admin page: failed to load users")
         return None
     return {u["uid"]: u for u in users if u["uid"] != actor.uid}
+
+
+# ---------------------------------------------------------------- 로그 조회 (audit)
+
+ACTION_NAMES = {
+    "create_user": "계정 생성",
+    "disable_user": "비활성화",
+    "enable_user": "활성화",
+    "delete_user": "계정 삭제",
+    "dicom_upload": "DICOM 업로드",
+}
+DETAIL_NAMES = {"role": "역할", "name": "이름", "saved": "저장", "duplicate": "중복", "failed": "실패"}
+
+
+def get_admin_logs(limit=100, query=""):
+    try:
+        logs = db.list_logs(db.ADMIN_LOGS, limit)
+    except Exception:
+        logger.exception("admin page: failed to load admin logs")
+        return None
+
+    rows = []
+    for log in logs:
+        at = log.get("at")
+        if at is not None:
+            at = at.astimezone()
+
+        detail_parts = []
+        for key, value in (log.get("detail") or {}).items():
+            if key == "role":
+                value = ROLES.get(value, value)
+            detail_parts.append(f"{DETAIL_NAMES.get(key, key)}: {value}")
+
+        row = {
+            "시각": at,
+            "관리자": log.get("actor_email"),
+            "작업": ACTION_NAMES.get(log.get("action"), log.get("action")),
+            "대상": log.get("target_email") or "",
+            "상세": ", ".join(detail_parts),
+            "대상 UID": log.get("target_uid") or "",
+        }
+        row_text = " ".join(str(v) for v in row.values()).lower()
+        if query and query.lower() not in row_text:
+            continue
+        rows.append(row)
+    return rows
+
+
+def get_login_logs(limit=100, query=""):
+    try:
+        logs = db.list_logs(db.LOGIN_LOGS, limit)
+    except Exception:
+        logger.exception("admin page: failed to load login logs")
+        return None
+
+    rows = []
+    for log in logs:
+        at = log.get("at")
+        if at is not None:
+            at = at.astimezone()
+
+        row = {
+            "시각": at,
+            "이메일": log.get("email"),
+            "결과": "성공" if log.get("success") else "실패",
+            "사유": log.get("reason") or "",
+            "UID": log.get("uid") or "",
+        }
+        row_text = " ".join(str(v) for v in row.values()).lower()
+        if query and query.lower() not in row_text:
+            continue
+        rows.append(row)
+    return rows
+
+
+# ---------------------------------------------------------------- 업로드 내역 조회 (dicom_store)
+
+def get_recent_studies(limit=50, query=""):
+    """업로드 내역 행 목록."""
+    try:
+        studies = list_recent_studies(limit)
+    except Exception:
+        logger.exception("admin page: failed to load studies")
+        return None
+
+    rows = []
+    for s in studies:
+        updated_at = s.get("updated_at")
+        if updated_at is not None:
+            updated_at = updated_at.astimezone()
+
+        row = {
+            "환자 ID": s.get("patient_id", ""),
+            "환자명": s.get("patient_name", ""),
+            "검사일": s.get("study_date", ""),
+            "모달리티": ", ".join(s.get("modalities", [])),
+            "설명": s.get("description", ""),
+            "시리즈 수": s.get("num_series", 0),
+            "영상 수": s.get("num_instances", 0),
+            "최근 업로드": updated_at,
+            "Study UID": s["study_uid"],
+        }
+        row_text = " ".join(str(v) for v in row.values()).lower()
+        if query and query.lower() not in row_text:
+            continue
+        rows.append(row)
+    return rows
+
+
+# ---------------------------------------------------------------- 판독 현황 조회·잠금 해제 (reading)
+
+def get_reading_studies(limit=50, statuses=None, query=""):
+    """검사별 판독 상태 행. statuses: [WAITING, READING, COMPLETED] 중 고른 상태만 (None이면 전체)."""
+    try:
+        studies = list_recent_studies(limit)
+    except Exception:
+        logger.exception("admin page: failed to load studies")
+        return None
+
+    rows = []
+    for s in studies:
+        status = reading.status_of(s)
+        if statuses and status not in statuses:
+            continue
+
+        started_at = None
+        if status == reading.READING and s.get("read_started_at") is not None:
+            started_at = s["read_started_at"].astimezone()
+        completed_at = None
+        if status == reading.COMPLETED and s.get("read_completed_at") is not None:
+            completed_at = s["read_completed_at"].astimezone()
+
+        row = {
+            "판독 상태": reading.STATUS_NAMES[status],
+            "판독의": s.get("reader_email") or "",
+            "판독 시작": started_at,
+            "판독 완료": completed_at,
+            "환자 ID": s.get("patient_id", ""),
+            "환자명": s.get("patient_name", ""),
+            "검사일": s.get("study_date", ""),
+            "모달리티": ", ".join(s.get("modalities", [])),
+            "설명": s.get("description", ""),
+            "UID": s["study_uid"],
+        }
+        row_text = " ".join(str(v) for v in row.values()).lower()
+        if query and query.lower() not in row_text:
+            continue
+        rows.append(row)
+    return rows
+
+
+def get_status_history(study_uid):
+    try:
+        history = reading.list_status_history(study_uid)
+    except Exception:
+        logger.exception("admin page: failed to load status history")
+        return None
+
+    rows = []
+    for h in history:
+        at = h.get("at")
+        if at is not None:
+            at = at.astimezone()
+
+        rows.append({
+            "시각": at,
+            "작업": reading.ACTION_NAMES.get(h.get("action"), h.get("action")),
+            "상태": reading.STATUS_NAMES.get(h.get("to_status"), h.get("to_status") or ""),
+            "실행자": h.get("actor_email") or "",
+            "사유": h.get("reason") or "",
+        })
+    return rows
+
+
+def do_force_release(study_uid, reason):
+    Session.require_admin(force=True)
+    actor = Session.actor()
+    try:
+        reading.force_release(study_uid, actor, reason)
+    except reading.ReadingError as e:
+        return {"ok": False, "message": e.message}
+    return {"ok": True, "message": "판독 잠금을 해제했습니다. 검사가 판독 대기로 돌아갔습니다."}
