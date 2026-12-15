@@ -1,6 +1,6 @@
 import pathlib
 import streamlit as st
-from service_modules.authentication import AuthError, sign_in
+from service_modules.session import AuthError, Session
 
 css_path = pathlib.Path(__file__).resolve().parent.parent / "css" / "login.css"
 css = css_path.read_text(encoding="utf-8")
@@ -18,9 +18,8 @@ if submit:
         st.error("이메일 또는 비밀번호가 비어있습니다.")
     else:
         try:
-            session = sign_in(email, pw)
+            Session.sign_in(email, pw)
         except AuthError as e:
             st.error(e.message)
         else:
-            st.session_state.session = session
             st.rerun()
