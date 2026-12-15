@@ -34,6 +34,47 @@ def adjust_brightness_gamma(image: Image.Image, gamma: float = 1.0) -> Image.Ima
     
     return Image.fromarray(result_array)
 
+EQUALIZE_METHODS = ("none", "global", "clahe")
+
+
+def equalize_histogram(image: Image.Image, method: str = "global", clip_limit: float = 0.01,
+                       tiles: int = 8) -> Image.Image:
+    """히스토그램 평활화. 흑백(L)으로 처리한다.
+
+    method
+      - "none"  : 그대로 돌려준다
+      - "global": 영상 전체 누적분포(CDF)로 밝기를 다시 매핑해 0~255를 고르게 쓰게 한다
+      - "clahe" : 영상을 tiles×tiles 구역으로 나눠 구역별로 평활화하고(skimage equalize_adapthist),
+                  clip_limit로 히스토그램 봉우리를 잘라 잡음이 과하게 강조되지 않게 한다 (0 < clip_limit <= 1)
+    """
+    _validate_image(image)
+    if method == "none":
+        return image
+    gray = np.asarray(image.convert("L"))
+
+    if method == "global":
+        hist = np.bincount(gray.ravel(), minlength=256)
+        cdf = hist.cumsum()
+        cdf_min = cdf[np.flatnonzero(hist)[0]]
+        if cdf[-1] == cdf_min:  # 모든 픽셀이 같은 밝기 → 바꿀 분포가 없음
+            return Image.fromarray(gray)
+        lut = np.round((cdf - cdf_min) / (cdf[-1] - cdf_min) * 255).clip(0, 255).astype(np.uint8)
+        return Image.fromarray(lut[gray])
+
+    if method == "clahe":
+        if not 0 < clip_limit <= 1:
+            raise ValueError("CLAHE clip limit은 0보다 크고 1 이하여야 합니다.")
+        if tiles < 1:
+            raise ValueError("CLAHE 구역 수는 1 이상이어야 합니다.")
+        from skimage.exposure import equalize_adapthist
+
+        kernel = max(8, min(gray.shape) // tiles)
+        out = equalize_adapthist(gray, kernel_size=kernel, clip_limit=clip_limit)
+        return Image.fromarray(np.round(out * 255).astype(np.uint8))
+
+    raise ValueError(f"지원하지 않는 평활화 방법입니다: {method}")
+
+
 def analyze_roi(image: Image.Image, x1: int, y1: int, x2: int, y2: int) -> dict:
 
     _validate_roi(image, x1, y1, x2, y2)
