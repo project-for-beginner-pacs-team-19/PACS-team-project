@@ -15,9 +15,9 @@ from service_modules.reading import (
 from service_modules.user_admin import (
     MIN_PASSWORD_LENGTH,
     ROLES,
-    do_create_user,
-    do_delete_user,
-    do_set_disabled,
+    create_user,
+    delete_user,
+    set_disabled,
     get_manageable_users,
     get_users,
 )
@@ -98,13 +98,13 @@ def _user_actions(uid):
     disabled = target["disabled"]
     st.write(f'**{target["email"]}** ({target["name"] or "-"}) · 현재 **{"비활성" if disabled else "활성"}**')
     if st.button("활성화" if disabled else "비활성화", width="stretch"):
-        _finish(do_set_disabled(uid, not disabled))
+        _finish(set_disabled(uid, not disabled))
 
     st.warning("계정 삭제는 되돌릴 수 없습니다.")
     confirm = st.text_input("삭제하려면 이 계정의 이메일을 입력하세요", key=_nonce_key(f"delete_confirm_{uid}"))
     if st.button("계정 삭제", type="primary", width="stretch",
                  disabled=confirm.strip() != target["email"]):
-        _finish(do_delete_user(uid, confirm, target["email"]))
+        _finish(delete_user(uid, confirm, target["email"]))
 
 
 # ---------------------------------------------------------------- 작업별 화면
@@ -141,7 +141,7 @@ def view_create_user(middle, right):
             password = st.text_input("임시 비밀번호", type="password", help=f"{MIN_PASSWORD_LENGTH}자 이상")
             password_check = st.text_input("비밀번호 확인", type="password")
             if st.form_submit_button("계정 생성", type="primary", width="stretch"):
-                _finish(do_create_user(email, name, role, password, password_check))
+                _finish(create_user(email, name, role, password, password_check))
     with right:
         _show_result()
         _table(get_users())
