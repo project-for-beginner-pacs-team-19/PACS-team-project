@@ -1,5 +1,5 @@
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFilter
 
 def _validate_image(image: Image.Image) -> None:
     if image is None or not isinstance(image, Image.Image):
@@ -72,3 +72,28 @@ def draw_roi_box(
     draw = ImageDraw.Draw(boxed_image)
     draw.rectangle([x1, y1, x2, y2], outline=color, width=line_width)
     return boxed_image
+
+def apply_unsharp_mask(
+    image: Image.Image,
+    radius: float = 2.0,
+    amount: float = 1.0,
+) -> Image.Image:
+    
+    if radius <= 0:
+        raise ValueError("블러 반경(radius)은 0보다 커야 합니다.")
+    if amount < 0:
+        raise ValueError("선명화 강도(amount)는 0 이상이어야 합니다.")
+
+    working_img = image if image.mode in ("L", "RGB") else image.convert("RGB")
+
+    if amount == 0:
+        return working_img.copy()
+
+    orig_arr = np.array(working_img, dtype=np.float32)
+    blurred_img = working_img.filter(ImageFilter.GaussianBlur(radius=radius))
+    blur_arr = np.array(blurred_img, dtype=np.float32)
+
+    sharpened_arr = orig_arr + amount * (orig_arr - blur_arr)
+    sharpened_arr = np.clip(sharpened_arr, 0, 255).astype(np.uint8)
+
+    return Image.fromarray(sharpened_arr, mode=working_img.mode)
