@@ -9,14 +9,16 @@ authors = [
 requires-python = ">=3.13"
 dependencies = [
     "firebase-admin>=7.8.0",
+    "opencxr>=1.2.0",
     "pydicom>=3.0.2",
+    "pylibjpeg>=2.1.0",
+    "pylibjpeg-libjpeg>=2.5.0",
+    "pylibjpeg-openjpeg>=2.6.0",
     "requests>=2.34.2",
+    "scikit-image>=0.24",
     "streamlit>=1.67.0",
 ]
 
-[project.scripts]
-pacs-team-project = "pacs_team_project:main"
-
-[build-system]
-requires = ["uv_build>=0.13.5,<0.14.0"]
-build-backend = "uv_build"
+[tool.uv]
+# 설치할 패키지가 아니라 `streamlit run app.py`로 실행하는 앱이므로 빌드하지 않는다.
+package = false
