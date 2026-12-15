@@ -15,6 +15,7 @@ dicom_root는 .streamlit/secrets.toml 의 [storage] dicom_root 에서 읽는다.
 
 import hashlib
 import io
+import logging
 import os
 import re
 from datetime import datetime
@@ -33,6 +34,8 @@ from pydicom.uid import ExplicitVRLittleEndian, SecondaryCaptureImageStorage, ge
 from service_modules import db
 from service_modules.audit import log_admin_action
 from service_modules.reading import INITIAL_STATUS, registration_history
+
+logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 UID_RE = re.compile(r"^[0-9]+(\.[0-9]+)*$")
@@ -207,6 +210,38 @@ def store_dicom_files(files, actor, on_progress=None):
 
 def list_recent_studies(limit=50):
     return db.list_recent_studies(limit)
+
+
+def get_recent_studies(limit=50, query=""):
+    """관리자 화면용 업로드 내역 행 목록. 불러오기에 실패하면 None."""
+    try:
+        studies = list_recent_studies(limit)
+    except Exception:
+        logger.exception("admin page: failed to load studies")
+        return None
+
+    rows = []
+    for s in studies:
+        updated_at = s.get("updated_at")
+        if updated_at is not None:
+            updated_at = updated_at.astimezone()
+
+        row = {
+            "환자 ID": s.get("patient_id", ""),
+            "환자명": s.get("patient_name", ""),
+            "검사일": s.get("study_date", ""),
+            "모달리티": ", ".join(s.get("modalities", [])),
+            "설명": s.get("description", ""),
+            "시리즈 수": s.get("num_series", 0),
+            "영상 수": s.get("num_instances", 0),
+            "최근 업로드": updated_at,
+            "Study UID": s["study_uid"],
+        }
+        row_text = " ".join(str(v) for v in row.values()).lower()
+        if query and query.lower() not in row_text:
+            continue
+        rows.append(row)
+    return rows
 
 
 # ---------------------------------------------------------------- 조회 (뷰어용)

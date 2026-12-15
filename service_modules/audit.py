@@ -45,10 +45,79 @@ def log_login(email, success, uid=None, reason=None):
     except (google_exceptions.GoogleAPICallError, google_exceptions.RetryError):
         logger.exception("failed to write login log")
 
-def list_admin_logs(limit=100):
-    """최근 로그부터 limit개를 반환한다. collection: ADMIN_LOGS 또는 LOGIN_LOGS"""
-    return db.list_logs(db.ADMIN_LOGS, limit)
 
-def list_login_logs(limit=100):
-    """최근 로그부터 limit개를 반환한다. collection: ADMIN_LOGS 또는 LOGIN_LOGS"""
-    return db.list_logs(db.LOGIN_LOGS, limit)
+# ---------------------------------------------------------------- 관리자 화면용 조회
+# 화면에 바로 넣을 수 있는 행(dict) 목록을 반환. 불러오기에 실패하면 None.
+
+ACTION_NAMES = {
+    "create_user": "계정 생성",
+    "disable_user": "비활성화",
+    "enable_user": "활성화",
+    "delete_user": "계정 삭제",
+    "dicom_upload": "DICOM 업로드",
+}
+DETAIL_NAMES = {"role": "역할", "name": "이름", "saved": "저장", "duplicate": "중복", "failed": "실패"}
+
+
+def get_admin_logs(limit=100, query=""):
+    # user_admin이 이 모듈을 import하므로, 서로 import가 물리지 않게 여기서 가져온다.
+    from service_modules.user_admin import ROLES
+
+    try:
+        logs = db.list_logs(db.ADMIN_LOGS, limit)
+    except Exception:
+        logger.exception("admin page: failed to load admin logs")
+        return None
+
+    rows = []
+    for log in logs:
+        at = log.get("at")
+        if at is not None:
+            at = at.astimezone()
+
+        detail_parts = []
+        for key, value in (log.get("detail") or {}).items():
+            if key == "role":
+                value = ROLES.get(value, value)
+            detail_parts.append(f"{DETAIL_NAMES.get(key, key)}: {value}")
+
+        row = {
+            "시각": at,
+            "관리자": log.get("actor_email"),
+            "작업": ACTION_NAMES.get(log.get("action"), log.get("action")),
+            "대상": log.get("target_email") or "",
+            "상세": ", ".join(detail_parts),
+            "대상 UID": log.get("target_uid") or "",
+        }
+        row_text = " ".join(str(v) for v in row.values()).lower()
+        if query and query.lower() not in row_text:
+            continue
+        rows.append(row)
+    return rows
+
+
+def get_login_logs(limit=100, query=""):
+    try:
+        logs = db.list_logs(db.LOGIN_LOGS, limit)
+    except Exception:
+        logger.exception("admin page: failed to load login logs")
+        return None
+
+    rows = []
+    for log in logs:
+        at = log.get("at")
+        if at is not None:
+            at = at.astimezone()
+
+        row = {
+            "시각": at,
+            "이메일": log.get("email"),
+            "결과": "성공" if log.get("success") else "실패",
+            "사유": log.get("reason") or "",
+            "UID": log.get("uid") or "",
+        }
+        row_text = " ".join(str(v) for v in row.values()).lower()
+        if query and query.lower() not in row_text:
+            continue
+        rows.append(row)
+    return rows
