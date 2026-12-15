@@ -290,6 +290,40 @@ def load_instance_image(sop_uid):
     return Image.fromarray(array)
 
 
+@st.cache_data(max_entries=20, show_spinner=False)
+def load_window_pixels(sop_uid):
+    """흑백 첫 프레임의 Modality LUT 적용 픽셀과 반전 여부."""
+    _, path = _instance_file(sop_uid)
+    try:
+        ds = pydicom.dcmread(path)
+        if int(ds.get("SamplesPerPixel", 1)) != 1:
+            return None, False
+        pixels = ds.pixel_array
+        if int(ds.get("NumberOfFrames", 1) or 1) > 1:
+            pixels = pixels[0]
+        values = apply_modality_lut(pixels, ds).astype(np.float64)
+        if values.ndim != 2 or not np.isfinite(values).all():
+            raise ValueError("Invalid grayscale pixels")
+        return values, ds.get("PhotometricInterpretation") == "MONOCHROME1"
+    except (InvalidDicomError, OSError, EOFError, ValueError, RuntimeError, AttributeError, NotImplementedError, TypeError) as e:
+        raise DicomStoreError("Window 설정용 픽셀을 읽을 수 없습니다.") from e
+
+
+def load_window_image(sop_uid, width, level):
+    values, mono1 = load_window_pixels(sop_uid)
+    if values is None:
+        return load_instance_image(sop_uid)
+    if not np.isfinite(width) or not np.isfinite(level) or width < 1:
+        raise ValueError("Invalid Window Width/Level")
+    if width == 1:
+        result = np.where(values > level - 0.5, 255, 0)
+    else:
+        result = np.clip(((values - (level - 0.5)) / (width - 1) + 0.5) * 255, 0, 255)
+    if mono1:
+        result = 255 - result
+    return Image.fromarray(result.astype(np.uint8))
+
+
 # ---------------------------------------------------------------- 파생 영상 저장 (AI 결과)
 
 # 원본에서 그대로 복사할 환자·검사 태그 (같은 검사에 묶이도록)

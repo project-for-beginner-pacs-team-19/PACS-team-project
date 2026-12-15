@@ -2,7 +2,7 @@ import pathlib
 
 import streamlit as st
 from google.api_core.exceptions import GoogleAPIError
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageEnhance
 
 from service_modules.ai_processing import SUPPORTED_MODALITIES as AI_MODALITIES
 from service_modules.ai_processing import AIError, model_name, run_on_instance
@@ -25,6 +25,8 @@ from service_modules.dicom_store import (
     list_recent_studies,
     list_series,
     load_instance_image,
+    load_window_pixels,
+    load_window_image,
 )
 from service_modules.image_processing import (
     EQUALIZE_METHODS,
@@ -91,7 +93,7 @@ def _instances(series_uid):
 
 
 @st.cache_data(max_entries=32, show_spinner=False)
-def _render(sop_uid, gamma, roi, eq="none", clip=DEFAULT_CLIP):
+def _render(sop_uid, gamma, roi, eq="none", clip=DEFAULT_CLIP, brightness=0, contrast=1.0, invert=False, window=None):
     """화면 하나의 표시 영상과 ROI 통계. 슬라이더를 움직일 때 바뀌지 않은 화면은 다시 계산하지 않는다.
 
     처리 순서: 히스토그램 평활화(eq: none/global/clahe, clip: CLAHE clip limit) → 감마
@@ -100,7 +102,12 @@ def _render(sop_uid, gamma, roi, eq="none", clip=DEFAULT_CLIP):
     잘못된 ROI·설정은 ValueError (image_processing에서 발생)
     """
     original = load_instance_image(sop_uid)
-    processed = adjust_brightness_gamma(equalize_histogram(original, eq, clip_limit=clip), gamma=gamma)
+    processed = adjust_brightness_gamma(equalize_histogram(load_window_image(sop_uid, *window) if window else original, eq, clip_limit=clip), gamma=gamma)
+    if contrast != 1.0:
+        processed = ImageEnhance.Contrast(processed).enhance(contrast)
+    if brightness or invert:
+        table = [255 - max(0, min(255, i + brightness)) if invert else max(0, min(255, i + brightness)) for i in range(256)]
+        processed = processed.point(table * len(processed.getbands()))
     if roi is None:
         return processed, None, None
     shown = draw_roi_box(processed, *roi, color="red", line_width=3)
@@ -136,18 +143,18 @@ def _draw_marks(image, marks):
 
 
 @st.cache_data(max_entries=32, show_spinner=False)
-def _display(sop_uid, gamma, roi, eq, clip, zoom, center, marks=()):
+def _display(sop_uid, gamma, roi, eq, clip, zoom, center, marks=(), brightness=0, contrast=1.0, invert=False, rotation=0, window=None):
     """_render 결과에 병변 주석 상자를 그리고, 배율·중심에 맞춰 잘라 확대한 표시 영상.
     통계는 확대·주석과 무관 (원본 좌표 기준 ROI).
 
     center: (cx, cy) 원본 영상 좌표, None이면 영상 가운데
     marks : 병변 주석 ((번호, x1, y1, x2, y2), ...)
     """
-    shown, orig_stats, proc_stats = _render(sop_uid, gamma, roi, eq, clip)
+    shown, orig_stats, proc_stats = _render(sop_uid, gamma, roi, eq, clip, brightness, contrast, invert, window)
     if marks:
         shown = _draw_marks(shown, marks)
     if zoom <= 1:
-        return shown, orig_stats, proc_stats
+        return shown.rotate(rotation, expand=True), orig_stats, proc_stats
     width, height = shown.size
     view_w, view_h = _view_size(width, zoom), _view_size(height, zoom)
     cx, cy = center or (None, None)
@@ -158,7 +165,7 @@ def _display(sop_uid, gamma, roi, eq, clip, zoom, center, marks=()):
     scale = ZOOM_OUTPUT / max(view_w, view_h)
     if scale > 1:
         crop = crop.resize((round(view_w * scale), round(view_h * scale)), Image.Resampling.BICUBIC)
-    return crop, orig_stats, proc_stats
+    return crop.rotate(rotation, expand=True), orig_stats, proc_stats
 
 
 # 판독 상태·판독문·이력 (다른 판독의가 바꿀 수 있어 짧게 캐시, 내가 바꾸면 _clear_reading_caches로 비운다)
@@ -351,7 +358,8 @@ def _on_layout_change():
 
 def _empty_viewport():
     return {"study_uid": None, "series_uid": None, "sop_uid": None, "gamma": 1.0, "roi": None,
-            "eq": "none", "clip": DEFAULT_CLIP, "zoom": 1.0, "center": None}
+            "eq": "none", "clip": DEFAULT_CLIP, "zoom": 1.0, "center": None,
+            "brightness": 0, "contrast": 1.0, "invert": False, "rotation": 0}
 
 
 def _open_patient(patient):
@@ -443,13 +451,13 @@ def _ctr_text(ctr):
             "0.5 초과 시 심비대 의심 기준 · 교육용 참고값)")
 
 
-def _save_result(study_uid, series_uid, sop_uid, gamma, roi, eq, clip):
+def _save_result(study_uid, series_uid, sop_uid, gamma, roi, eq, clip, brightness=0, contrast=1.0, invert=False, rotation=0, window=None):
     """결과 저장 버튼 콜백: 활성 화면의 명암 보정 설정(평활화·감마)·ROI와 ROI 통계를 처리 이력에 남긴다."""
     if not Session.allowed(VIEWER_ROLE, force=True):  # 데이터를 바꾸는 작업이라 세션을 즉시 재검증
         return  # 세션이 무효면 로그인 화면으로, 역할이 바뀌었으면 맞는 페이지로 다음 실행에서 app.py가 보낸다
     actor = Session.actor()
     try:
-        _, orig_stats, proc_stats = _render(sop_uid, gamma, roi, eq, clip)
+        _, orig_stats, proc_stats = _render(sop_uid, gamma, roi, eq, clip, brightness, contrast, invert, window)
     except DicomStoreError as e:
         st.session_state.view_notice = ("error", e.message)
         return
@@ -464,7 +472,7 @@ def _save_result(study_uid, series_uid, sop_uid, gamma, roi, eq, clip):
         reading.record_processing(
             study_uid, actor, series_uid=series_uid, sop_uid=sop_uid,
             algorithm=INTENSITY_ALGORITHM, version=INTENSITY_VERSION,
-            params={"equalize": eq, "clip_limit": round(clip, 3) if eq == "clahe" else None, "gamma": round(gamma, 2)},
+            params={"equalize": eq, "clip_limit": round(clip, 3) if eq == "clahe" else None, "gamma": round(gamma, 2), "brightness": brightness, "contrast": contrast, "invert": invert, "rotation": rotation, "window": list(window) if window else None},
             roi=roi, features={**stats(proc_stats), "original": stats(orig_stats)},
         )
     except ReadingError as e:
@@ -579,7 +587,9 @@ def _load_processing(log):
         vp = {**_empty_viewport(),
               "study_uid": log["study_uid"], "series_uid": log["series_uid"], "sop_uid": log["sop_uid"],
               "gamma": float(params.get("gamma", 1.0)), "roi": tuple(roi) if roi else None,
-              "eq": params.get("equalize") or "none", "clip": float(params.get("clip_limit") or DEFAULT_CLIP)}
+              "eq": params.get("equalize") or "none", "clip": float(params.get("clip_limit") or DEFAULT_CLIP),
+              "brightness": int(params.get("brightness", 0)), "contrast": float(params.get("contrast", 1.0)),
+              "invert": bool(params.get("invert", False)), "rotation": int(params.get("rotation", 0)), "window": tuple(params["window"]) if params.get("window") else None}
     viewports[active] = vp
     st.session_state.ctl_bound = None  # 조작 위젯을 불러온 값으로 다시 채운다
     st.session_state.view_notice = ("info", f"처리 이력을 화면 {active + 1}에 불러왔습니다.")
@@ -727,6 +737,9 @@ if st.session_state.get("ctl_bound") != (patient_key, active):
     st.session_state.ctl_study = active_vp["study_uid"]
     st.session_state.ctl_series = active_vp["series_uid"]
     st.session_state.ctl_instance = active_vp["sop_uid"]
+    for name, default in (("brightness", 0), ("contrast", 1.0), ("invert", False), ("rotation", 0)):
+        st.session_state[f"extra_{name}"] = active_vp.get(name, default)
+    st.session_state.pop("window_bound", None)
     st.session_state.gamma_val = active_vp["gamma"]
     st.session_state.eq_method = active_vp.get("eq", "none")
     st.session_state.eq_clip = active_vp.get("clip", DEFAULT_CLIP)
@@ -788,6 +801,15 @@ with pick_col:
             key="ctl_instance",
         )
 
+        ids = list(instance_by_uid)
+        index = ids.index(sop_uid)
+        prev, nxt = st.columns(2)
+        def _navigate(uid):
+            st.session_state.ctl_instance = uid
+        prev.button("이전", on_click=_navigate, args=(ids[max(0, index-1)],), disabled=index == 0)
+        nxt.button("다음", on_click=_navigate, args=(ids[min(len(ids)-1, index+1)],), disabled=index == len(ids)-1)
+        st.caption(f"{index+1} / {len(ids)}")
+
 # ---------------------------------------------------------------- 탑: 화면 분할 + 영상처리 설정 바 (활성 화면)
 # (설명 문구는 각 요소의 ? 툴팁으로 옮김)
 with top_bar:
@@ -836,6 +858,10 @@ else:
         with col_reset:
             if st.button("초기화", help="활성 화면의 평활화·감마·확대·ROI 좌표를 처음 값으로 되돌립니다.",
                          use_container_width=True):
+                for name, default in (("brightness", 0), ("contrast", 1.0), ("invert", False), ("rotation", 0)):
+                    st.session_state[f"extra_{name}"] = default
+                active_vp["window"] = None
+                st.session_state.pop("window_bound", None)
                 st.session_state.gamma_val = 1.0
                 st.session_state.eq_method = "none"
                 st.session_state.eq_clip = DEFAULT_CLIP
@@ -913,11 +939,41 @@ else:
             y2 = st.number_input("ROI y2", min_value=0, max_value=height, key="roi_y2",
                                  help=f"ROI 끝 Y (영상 세로 {height}px)")
 
+        with pick_col:
+            with st.expander("추가 영상 조작"):
+                for name, default in (("brightness", 0), ("contrast", 1.0), ("invert", False), ("rotation", 0)):
+                    st.session_state.setdefault(f"extra_{name}", active_vp.get(name, default))
+                window = None
+                try:
+                    pixels, _ = load_window_pixels(sop_uid)
+                except DicomStoreError as e:
+                    pixels = None
+                    st.caption(e.message)
+                if pixels is not None:
+                    if st.session_state.get("window_bound") != (patient_key, active, sop_uid):
+                        saved = active_vp.get("window") if active_vp.get("sop_uid") == sop_uid else None
+                        low, high = float(pixels.min()), float(pixels.max())
+                        st.session_state.window_enabled = saved is not None
+                        st.session_state.window_width, st.session_state.window_level = saved or (max(1.0, high-low+1), (high+low+1)/2)
+                        st.session_state.window_bound = (patient_key, active, sop_uid)
+                    if st.checkbox("Window/Level 직접 조절", key="window_enabled"):
+                        ww = st.number_input("Window Width", min_value=1.0, step=10.0, key="window_width")
+                        wl = st.number_input("Window Level", step=10.0, key="window_level")
+                        window = (float(ww), float(wl))
+                    else:
+                        st.session_state.pop("window_bound", None)
+                brightness = st.slider("밝기", -100, 100, key="extra_brightness")
+                contrast = st.slider("대비", 0.5, 3.0, step=0.1, key="extra_contrast")
+                rotation = st.selectbox("회전", [0, 90, 180, 270], key="extra_rotation")
+                invert = st.checkbox("흑백 반전", key="extra_invert")
+                st.caption("회전은 표시 전용이며 ROI·이동 좌표는 원본 기준입니다.")
+
         # 조작 위젯 값을 활성 화면 상태에 반영
         active_vp.update(
             study_uid=study_uid, series_uid=series_uid, sop_uid=sop_uid,
             gamma=float(gamma), roi=(int(x1), int(y1), int(x2), int(y2)),
             eq=eq, clip=float(clip), zoom=float(zoom), center=(int(cx), int(cy)),
+            brightness=brightness, contrast=contrast, invert=invert, rotation=rotation, window=window,
         )
         with col_save:
             can_save = _can_process(study_uid)
@@ -925,7 +981,7 @@ else:
                 "결과 저장",
                 on_click=_save_result,
                 args=(study_uid, series_uid, sop_uid, active_vp["gamma"], active_vp["roi"],
-                      active_vp["eq"], active_vp["clip"]),
+                      active_vp["eq"], active_vp["clip"], brightness, contrast, invert, rotation, window),
                 disabled=not can_save,
                 help="활성 화면의 평활화·감마·ROI와 ROI 통계를 처리 이력에 저장합니다." if can_save
                 else "판독을 시작한(내가 판독 중인) 검사에서만 처리 결과를 저장할 수 있습니다.",
@@ -965,7 +1021,8 @@ with view_col:
                 marks = tuple(marks_by_sop.get(vp["sop_uid"], ())) if st.session_state.ann_show else ()
                 shown, orig_stats, proc_stats = _display(vp["sop_uid"], vp["gamma"], vp["roi"], eq_i,
                                                          vp.get("clip", DEFAULT_CLIP), zoom_i, vp.get("center"),
-                                                         marks)
+                                                         marks, vp.get("brightness", 0), vp.get("contrast", 1.0),
+                                                         vp.get("invert", False), vp.get("rotation", 0), vp.get("window"))
             except DicomStoreError as e:
                 st.error(e.message)
                 if i == active:
@@ -982,6 +1039,10 @@ with view_col:
             if zoom_i > 1:
                 caption += f", 확대 {zoom_i:.1f}x (중심 {vp['center'][0]}, {vp['center'][1]})" if vp.get("center") \
                     else f", 확대 {zoom_i:.1f}x"
+            if vp.get("brightness", 0) or vp.get("contrast", 1.0) != 1.0 or vp.get("invert") or vp.get("rotation", 0):
+                caption += f", 밝기 {vp.get('brightness', 0)}, 대비 {vp.get('contrast', 1.0):.1f}, 회전 {vp.get('rotation', 0)}°"
+                if vp.get("invert"):
+                    caption += ", 반전"
             if vp["roi"]:
                 caption += ", 빨간색 사각형: ROI"
             if marks:
