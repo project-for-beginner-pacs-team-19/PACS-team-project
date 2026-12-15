@@ -8,14 +8,15 @@ import re
 from datetime import datetime
 
 import streamlit as st
-from firebase_admin import auth, firestore
+from firebase_admin import auth
 from firebase_admin import exceptions as firebase_exceptions
 from google.api_core import exceptions as google_exceptions
 
 from service_modules.audit import log_admin_action
-from service_modules.db import get_db, init_firebase
+from service_modules import db
 
-ROLES = {"admin": "관리자", "doctor": "의사", "user": "일반"}
+# admin: 계정·현황 관리 / radiographer: 영상 등록(DICOM 업로드) / doctor: 판독
+ROLES = {"admin": "관리자", "radiographer": "방사선사", "doctor": "판독의"}
 MIN_PASSWORD_LENGTH = 10
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
@@ -35,8 +36,8 @@ def _ms_to_datetime(ms):
 @st.cache_data(ttl=60, show_spinner=False)
 def list_users():
     """Auth 계정 + Firestore 프로필을 합친 사용자 목록. 변경 작업 후에는 캐시를 비운다."""
-    init_firebase()
-    profiles = {doc.id: doc.to_dict() or {} for doc in get_db().collection("users").stream()}
+    db.init_firebase()
+    profiles = db.list_user_profiles()
     rows = []
     for user in auth.list_users().iterate_all():
         profile = profiles.get(user.uid)
@@ -55,7 +56,7 @@ def list_users():
 
 
 def _check_not_self(actor, uid, what):
-    if uid == actor["uid"]:
+    if uid == actor.uid:
         raise AdminError(f"자기 자신의 계정은 {what}할 수 없습니다.")
 
 
@@ -71,7 +72,7 @@ def create_user(actor, email, password, name, role):
     if not name:
         raise AdminError("이름을 입력해 주세요.")
 
-    init_firebase()
+    db.init_firebase()
     try:
         user = auth.create_user(email=email, password=password, display_name=name)
     except auth.EmailAlreadyExistsError:
@@ -82,12 +83,7 @@ def create_user(actor, email, password, name, role):
         raise AdminError("계정 생성 중 오류가 발생했습니다.")
 
     try:
-        get_db().collection("users").document(user.uid).set({
-            "name": name,
-            "role": role,
-            "created_at": firestore.SERVER_TIMESTAMP,
-            "created_by": actor["uid"],
-        })
+        db.create_user_profile(user.uid, name, role, created_by=actor.uid)
     except (google_exceptions.GoogleAPICallError, google_exceptions.RetryError):
         # 프로필 없이 Auth 계정만 남지 않도록 되돌린다.
         auth.delete_user(user.uid)
@@ -101,7 +97,7 @@ def create_user(actor, email, password, name, role):
 def set_disabled(actor, uid, disabled):
     what = "비활성화" if disabled else "활성화"
     _check_not_self(actor, uid, what)
-    init_firebase()
+    db.init_firebase()
     try:
         user = auth.update_user(uid, disabled=disabled)
         if disabled:
@@ -118,7 +114,7 @@ def set_disabled(actor, uid, disabled):
 def delete_user(actor, uid):
     """Auth 계정과 users 문서를 모두 삭제한다. 로그에는 uid와 이메일만 남는다."""
     _check_not_self(actor, uid, "삭제")
-    init_firebase()
+    db.init_firebase()
     email = None
     try:
         email = auth.get_user(uid).email
@@ -129,7 +125,7 @@ def delete_user(actor, uid):
         raise AdminError("계정 삭제 중 오류가 발생했습니다.")
 
     try:
-        get_db().collection("users").document(uid).delete()
+        db.delete_user_profile(uid)
     except (google_exceptions.GoogleAPICallError, google_exceptions.RetryError):
         raise AdminError("계정은 삭제했지만 사용자 정보 문서를 지우지 못했습니다.")
 
