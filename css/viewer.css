@@ -1,0 +1,4 @@
+/* 본문 위쪽 기본 여백(약 6rem)을 줄여 상단 설정 바를 화면 맨 위에 붙인다 */
+[data-testid="stMainBlockContainer"] {
+    padding-top: 0rem;
+}
