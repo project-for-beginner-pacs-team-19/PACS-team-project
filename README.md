@@ -133,14 +133,16 @@ uv run python -m unittest discover -s tests
 
 ## JCloud 배포
 
-<!-- TODO: 팀 JCloud 인스턴스 기준으로 채우기 (접속 주소, 실행 방식, 재시작·복구 방법) -->
-
-1. 인스턴스에 저장소를 클론하고 `uv sync`
-2. `.streamlit/secrets.toml` 작성 (`dicom_root`는 인스턴스의 영구 저장 경로)
-3. 실행: `uv run streamlit run app.py --server.port <포트> --server.address 0.0.0.0`
+1. 인스턴스 생성 후, ssh -i (키페어) ubuntu@s.jedutools.io -p 포트 를 통하여 접속
+2. sudo apt update && sudo apt install -y git  으로 git을 설치
+3. sudo snap install astral-uv --classic       으로 uv를 설치
+4. 인스턴스에 저장소(https://github.com/project-for-beginner-pacs-team-19/PACS-team-project.git)를 클론
+5. `uv sync`
+6. `.streamlit/secrets.toml` 작성 (`dicom_root`는 인스턴스의 영구 저장 경로)
+7. 실행: `uv run streamlit run app.py --server.port <포트> --server.address 0.0.0.0`
    (세션이 끊겨도 유지되도록 `nohup`/`tmux`/`systemd` 등으로 실행)
-4. 첫 `AI 처리` 전에 모델 가중치 다운로드(약 750MB)가 가능한 디스크·네트워크인지 확인
-5. 복구: 프로세스 재시작만으로 복구됨 (영상은 `dicom_root`, 기록은 Firestore에 영구 저장)
+8. 첫 `AI 처리` 전에 모델 가중치 다운로드(약 750MB)가 가능한 디스크·네트워크인지 확인
+9. 복구: 프로세스 재시작만으로 복구됨 (영상은 `dicom_root`, 기록은 Firestore에 영구 저장)
 
 - 서비스 URL: (http://s.jedutools.io:52239/)
 
