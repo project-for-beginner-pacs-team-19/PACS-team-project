@@ -1,18 +1,13 @@
 import pathlib
-import hashlib
-import io
-
-import numpy as np
-import pydicom
-from pydicom.pixels import apply_modality_lut
-from pydicom.data import get_testdata_file
+import json
 
 import streamlit as st
 from google.api_core.exceptions import GoogleAPIError
 from PIL import Image, ImageDraw, ImageFont, ImageEnhance
 
 from service_modules.ai_processing import SUPPORTED_MODALITIES as AI_MODALITIES
-from service_modules.ai_processing import AIError, model_name, run_on_instance
+from service_modules.ai_processing import AIError, check_supported, model_name
+from service_modules.ai_processing import process as ai_process
 from service_modules.ai_processing import supports as ai_supports
 from service_modules import reading
 from service_modules.reading import (
@@ -25,8 +20,8 @@ from service_modules.reading import (
     status_of,
 )
 from service_modules.dicom_store import (
-    STATUS_DUPLICATE,
     STATUS_ERROR,
+    STATUS_SAVED,
     DicomStoreError,
     list_instances,
     list_recent_studies,
@@ -34,6 +29,7 @@ from service_modules.dicom_store import (
     load_instance_image,
     load_window_pixels,
     load_window_image,
+    store_derived_image,
 )
 from service_modules.image_processing import (
     EQUALIZE_METHODS,
@@ -117,13 +113,14 @@ STATUS_FILTERS = {
 # 명암 보정: 히스토그램 평활화(없음/전역/CLAHE) → 감마 순서로 적용
 EQ_NAMES = {"none": "없음", "global": "전역 평활화", "clahe": "CLAHE"}
 DEFAULT_CLIP = 0.01
-# 처리 이력의 알고리즘 이름 ("gamma"는 평활화를 넣기 전 기록)
+# 처리 이력의 알고리즘 이름 ("gamma"는 평활화를 넣기 전, "ai_segmentation"은 AI 결과를 자동 저장하던 때의 기록)
 INTENSITY_ALGORITHM, INTENSITY_VERSION = "intensity", "2"
-AI_ALGORITHM = "ai_segmentation"
+INTENSITY_AI_ALGORITHM = "intensity_ai"  # 전처리 + AI 분할을 '결과 저장'으로 한 번에 남긴 기록
 ALGORITHM_NAMES = {
     INTENSITY_ALGORITHM: "명암 보정 (평활화·감마·선명화) + ROI 통계",
+    INTENSITY_AI_ALGORITHM: "명암 보정 + AI 폐·심장 분할 + CTR",
     "gamma": "감마 보정 + ROI 통계",
-    AI_ALGORITHM: "AI 폐·심장 분할 + CTR",
+    "ai_segmentation": "AI 폐·심장 분할 + CTR",
 }
 ANNOTATION_COLOR = (255, 220, 0)  # 병변 주석 상자 (노랑)
 
@@ -144,13 +141,11 @@ def _instances(series_uid):
 
 
 @st.cache_data(max_entries=32, show_spinner=False)
-def _render(sop_uid, gamma, roi, eq="none", clip=DEFAULT_CLIP, brightness=0, contrast=1.0, invert=False, window=None, unsharp=None):
-    """화면 하나의 표시 영상과 ROI 통계. 슬라이더를 움직일 때 바뀌지 않은 화면은 다시 계산하지 않는 다.
+def _processed(sop_uid, gamma, eq="none", clip=DEFAULT_CLIP, brightness=0, contrast=1.0, invert=False, window=None, unsharp=None):
+    """전처리까지 적용한 영상 (ROI 상자·AI 오버레이 없음). 화면 표시, ROI 통계, AI 입력에 쓴다.
 
-    처리 순서: Window/Level → 평활화 → 감마 → 밝기/대비/반전 → 언샤프 마스킹 → ROI
-    roi: (x1, y1, x2, y2) 또는 None(ROI 없음)
-    반환: (표시 영상, 원본 ROI 통계, 보정 ROI 통계)  — roi가 None이면 통계는 None
-    잘못된 ROI·설정은 ValueError (image_processing에서 발생)
+    처리 순서: Window/Level → 평활화 → 감마 → 밝기/대비/반전 → 언샤프 마스킹
+    잘못된 설정은 ValueError (image_processing에서 발생)
     """
     original = load_instance_image(sop_uid)
     processed = adjust_brightness_gamma(equalize_histogram(load_window_image(sop_uid, *window) if window else original, eq, clip_limit=clip), gamma=gamma)
@@ -162,10 +157,40 @@ def _render(sop_uid, gamma, roi, eq="none", clip=DEFAULT_CLIP, brightness=0, con
     if unsharp is not None:
         radius, amount = unsharp
         processed = apply_unsharp_mask(processed, radius=radius, amount=amount)
+    return processed
+
+
+@st.cache_data(max_entries=8, show_spinner="AI 처리 중...")
+def _ai_result(sop_uid, gamma, eq, clip, brightness, contrast, invert, window, unsharp):
+    """전처리한 영상에 AI 폐·심장 분할과 CTR을 적용한 (오버레이 영상, CTR 또는 None). 실패하면 AIError.
+
+    같은 설정이면 다시 돌리지 않으므로, '결과 저장'은 화면에서 본 결과를 그대로 저장한다.
+    """
+    return ai_process(_processed(sop_uid, gamma, eq, clip, brightness, contrast, invert, window, unsharp))
+
+
+def _settings(vp):
+    """화면의 전처리 설정. _processed·_ai_result의 sop_uid 뒤 인자 순서와 같다."""
+    return (vp["gamma"], vp.get("eq", "none"), vp.get("clip", DEFAULT_CLIP), vp.get("brightness", 0),
+            vp.get("contrast", 1.0), vp.get("invert", False), vp.get("window"), vp.get("unsharp"))
+
+
+@st.cache_data(max_entries=32, show_spinner=False)
+def _render(sop_uid, gamma, roi, eq="none", clip=DEFAULT_CLIP, brightness=0, contrast=1.0, invert=False, window=None, unsharp=None, ai=False):
+    """화면 하나의 표시 영상과 ROI 통계. 슬라이더를 움직일 때 바뀌지 않은 화면은 다시 계산하지 않는 다.
+
+    처리 순서: 전처리(_processed) → AI 분할 오버레이(ai=True일 때) → ROI 상자
+    roi: (x1, y1, x2, y2) 또는 None(ROI 없음)
+    반환: (표시 영상, 원본 ROI 통계, 보정 ROI 통계)  — roi가 None이면 통계는 None.
+          보정 ROI 통계는 AI 오버레이를 칠하기 전 영상(전처리 결과)으로 계산한다.
+    잘못된 ROI·설정은 ValueError (image_processing에서 발생), AI 실패는 AIError
+    """
+    processed = _processed(sop_uid, gamma, eq, clip, brightness, contrast, invert, window, unsharp)
+    shown = _ai_result(sop_uid, gamma, eq, clip, brightness, contrast, invert, window, unsharp)[0] if ai else processed
     if roi is None:
-        return processed, None, None
-    shown = draw_roi_box(processed, *roi, color="red", line_width=3)
-    return shown, analyze_roi(original, *roi), analyze_roi(processed, *roi)
+        return shown, None, None
+    shown = draw_roi_box(shown, *roi, color="red", line_width=3)
+    return shown, analyze_roi(load_instance_image(sop_uid), *roi), analyze_roi(processed, *roi)
 
 
 def _view_size(size, zoom):
@@ -199,14 +224,14 @@ def _draw_marks(image, marks):
 
 
 @st.cache_data(max_entries=32, show_spinner=False)
-def _display(sop_uid, gamma, roi, eq, clip, zoom, center, marks=(), brightness=0, contrast=1.0, invert=False, rotation=0, window=None, unsharp=None):
+def _display(sop_uid, gamma, roi, eq, clip, zoom, center, marks=(), brightness=0, contrast=1.0, invert=False, rotation=0, window=None, unsharp=None, ai=False):
     """_render 결과에 병변 주석 상자를 그리고, 배율·중심에 맞춰 잘라 확대한 표시 영상.
     통계는 확대·주석과 무관 (원본 좌표 기준 ROI).
 
     center: (cx, cy) 원본 영상 좌표, None이면 영상 가운데
     marks : 병변 주석 ((번호, x1, y1, x2, y2), ...)
     """
-    shown, orig_stats, proc_stats = _render(sop_uid, gamma, roi, eq, clip, brightness, contrast, invert, window, unsharp)
+    shown, orig_stats, proc_stats = _render(sop_uid, gamma, roi, eq, clip, brightness, contrast, invert, window, unsharp, ai)
     if marks:
         shown = _draw_marks(shown, marks)
     width, height = shown.size
@@ -407,7 +432,7 @@ if st.session_state.get("viewer_actor_uid") != me.uid:
         if (_key in {"viewer_patient", "viewports", "vp_active", "viewer_mode", "ctl_bound", "ctl_sop",
                      "note_study", "rd_study", "view_notice", "rd_notice", "note_notice", "ann_notice",
                      "worklist_nonce", "window_bound", "ann_text", "compare_slot"}
-                or _key.startswith(("rd_", "ctl_", "wl_", "demo_", "test_", "local_", "roi_"))):
+                or _key.startswith(("rd_", "ctl_", "wl_", "roi_"))):
             st.session_state.pop(_key, None)
     st.session_state.viewer_actor_uid = me.uid
 st.session_state.setdefault("viewer_patient", None)
@@ -438,7 +463,8 @@ def _on_layout_change():
 def _empty_viewport():
     return {"study_uid": None, "series_uid": None, "sop_uid": None, "gamma": 1.0, "roi": None,
             "eq": "none", "clip": DEFAULT_CLIP, "zoom": 1.0, "center": None,
-            "brightness": 0, "contrast": 1.0, "invert": False, "rotation": 0, "unsharp": None}
+            "brightness": 0, "contrast": 1.0, "invert": False, "rotation": 0, "unsharp": None,
+            "ai": False}  # ai: 전처리 결과 위에 AI 분할을 미리 보기로 적용 중인지 (저장은 '결과 저장')
 
 
 def _bind_unsharp(settings):
@@ -470,74 +496,31 @@ def _activate(index):
     st.session_state.vp_active = index
 
 
-def _run_ai(study_uid, series_uid, sop_uid):
-    """AI 처리 버튼 콜백. 결과는 view_notice에 남기고, 성공하면 결과 영상을 빈 화면(없으면 옆 화면) 에 띄운다.
-    판독 중인(내가 잠근) 검사에서만 실행하고, 실행 결과는 처리 이력에 남긴다.
+def _toggle_ai():
+    """AI 처리/해제 버튼 콜백. 활성 화면의 전처리 결과 위에 AI 폐·심장 분할을 미리 보기로 적용하거나 해제한다.
+    아무것도 저장하지 않는다. 저장은 '결과 저장'에서 전처리 설정과 함께 한 번에 한다.
 
-    (콜백은 스크립트보다 먼저 실행되므로 화면 상태를 여기서 바꿀 수 있다)
+    (콜백은 스크립트보다 먼저 실행되므로, 지난 실행이 화면 상태에 반영해 둔 현재 설정을 그대로 쓴다)
     """
-    if not Session.allowed(VIEWER_ROLE, force=True):  # 데이터를 바꾸는 작업이라 세션을 즉시 재검증
-        return  # 세션이 무효면 로그인 화면으로, 역할이 바뀌었으면 맞는 페이지로 다음 실행에서 app.py가 보낸다
-    actor = Session.actor()
-    try:
-        reading.ensure_can_process(study_uid, actor)
-    except ReadingError as e:
-        _clear_reading_caches()
-        st.session_state.view_notice = ("error", e.message)
+    vp = st.session_state.viewports[st.session_state.vp_active]
+    if vp.get("ai"):
+        vp["ai"] = False
         return
-
+    if not Session.allowed(VIEWER_ROLE):
+        return  # 세션이 무효면 로그인 화면으로, 역할이 바뀌었으면 맞는 페이지로 다음 실행에서 app.py가 보낸다
     try:
-        with st.spinner("AI 처리 중..."):
-            result = run_on_instance(sop_uid, actor)
+        check_supported(vp["sop_uid"])
+        _, ctr = _ai_result(vp["sop_uid"], *_settings(vp))
     except (AIError, DicomStoreError) as e:
         st.session_state.view_notice = ("error", e.message)
         return
-    if result["status"] == STATUS_ERROR:
-        st.session_state.view_notice = ("error", f"AI 결과를 저장하지 못했습니다. {result['message']}")
+    except ValueError as e:
+        st.session_state.view_notice = ("error", f"설정 오류: {e}")
         return
-
-    # 처리 이력: 이미 같은 기록이 있으면(같은 사람이 같은 영상을 다시 처리) 새로 남기지 않는다.
-    ctr = result.get("ctr")
-    log_warning = ""
-    try:
-        reading.record_processing(
-            study_uid, actor, series_uid=series_uid, sop_uid=sop_uid,
-            algorithm=AI_ALGORITHM, version=model_name(),
-            features={k: ctr[k] for k in ("ctr", "heart_width", "thorax_width")} if ctr else None,
-            result_series_uid=result["series_uid"], result_sop_uid=result["sop_uid"],
-        )
-    except ReadingError as e:
-        if result["status"] != STATUS_DUPLICATE:
-            log_warning = f" (처리 이력은 저장하지 못했습니다: {e.message})"
-
-    _clear_reading_caches()
-    _series.clear()
-    _instances.clear()
-
-    # 결과는 보이는 화면 중 빈 화면에, 없으면 활성 화면 다음 화면에 띄운다.
-    # 1×1이라 옆 화면이 없으면 원본과 나란히 보이도록 1×2로 바꾼다.
-    viewports = st.session_state.viewports
-    active = st.session_state.vp_active
-    if st.session_state.get("viewer_mode") == COMPARE_MODE:
-        st.session_state.viewer_mode = SPLIT_MODE
-        _set_layout("1×2" if active < 2 else "2×2")
-    elif _visible_count() == 1:
-        _set_layout("1×2")
-    visible = _visible_count()
-    target = next(
-        (i for i in range(visible) if viewports[i]["sop_uid"] is None),
-        (active + 1) % visible,
-    )
-    viewports[target] = {**_empty_viewport(), "study_uid": result["study_uid"],
-                        "series_uid": result["series_uid"], "sop_uid": result["sop_uid"]}
-
-    ctr_text = f" · {_ctr_text(ctr)}" if ctr else " · CTR을 잴 수 없습니다 (폐 양쪽 또는 심장 영역이 충분히 잡히지 않음)."
-    if result["status"] == STATUS_DUPLICATE:
-        st.session_state.view_notice = ("info", f"이미 AI 처리된 영상입니다. 저장된 결과를 화면 {target + 1}에 표시합니다."
-                                                + ctr_text)
-    else:
-        st.session_state.view_notice = ("success", f"AI 처리 결과를 새 시리즈로 저장하고 화면 {target + 1}에 표시합니다."
-                                                   + ctr_text + log_warning)
+    vp["ai"] = True
+    ctr_text = _ctr_text(ctr) if ctr else "CTR을 잴 수 없습니다 (폐 양쪽 또는 심장 영역이 충분히 잡히지 않음)."
+    st.session_state.view_notice = ("info", f"화면 {st.session_state.vp_active + 1}에 AI 결과를 미리 보기로 적용했습니다. "
+                                            f"{ctr_text} · 저장하려면 '결과 저장'을 누르세요.")
 
 
 def _ctr_text(ctr):
@@ -545,38 +528,109 @@ def _ctr_text(ctr):
             "0.5 초과 시 심비대 의심 기준 · 교육용 참고값)")
 
 
-def _save_result(study_uid, series_uid, sop_uid, gamma, roi, eq, clip, brightness=0, contrast=1.0, invert=False, rotation=0, window=None, unsharp=None):
-    """결과 저장 버튼 콜백: 활성 화면의 명암 보정 설정(평활화·감마)·ROI와 ROI 통계를 처리 이력에 남 긴다."""
+def _result_description(params):
+    """결과 시리즈 설명 (DICOM 문자열이라 ASCII로 짧게). 예: 'AI seg+CTR | CLAHE0.01 G1.2 USM2/1'"""
+    parts = []
+    if params["window"]:
+        parts.append("WL{:g}/{:g}".format(*params["window"]))
+    if params["equalize"] == "global":
+        parts.append("HE")
+    elif params["equalize"] == "clahe":
+        parts.append(f"CLAHE{params['clip_limit']:g}")
+    if params["gamma"] != 1:
+        parts.append(f"G{params['gamma']:g}")
+    if params["brightness"]:
+        parts.append(f"B{params['brightness']:+d}")
+    if params["contrast"] != 1:
+        parts.append(f"C{params['contrast']:g}")
+    if params["invert"]:
+        parts.append("INV")
+    if params["unsharp"]:
+        parts.append("USM{:g}/{:g}".format(*params["unsharp"]))
+    return "AI seg+CTR" + (" | " + " ".join(parts) if parts else "")
+
+
+def _save_result(study_uid, series_uid, sop_uid, gamma, roi, eq, clip, brightness=0, contrast=1.0, invert=False, rotation=0, window=None, unsharp=None, ai=False):
+    """결과 저장 버튼 콜백: 활성 화면에 누적된 처리(전처리 설정 + AI 결과)와 ROI·통계를 한 번에 저장한다.
+
+    - 처리 이력 한 건: 전처리 파라미터 전체, AI 모델(적용 시), ROI, ROI 통계, CTR(적용 시)
+    - AI를 적용했으면 결과 영상(전처리 + 분할 오버레이)을 같은 검사의 새 시리즈로 저장하고 이력에 연결한다.
+      전처리만 한 결과는 저장한 설정으로 다시 만들 수 있으므로 영상은 저장하지 않는다.
+    - 회전은 표시 전용이라 이력에만 남기고 결과 영상에는 넣지 않는다.
+    """
     if not Session.allowed(VIEWER_ROLE, force=True):  # 데이터를 바꾸는 작업이라 세션을 즉시 재검증
         return  # 세션이 무효면 로그인 화면으로, 역할이 바뀌었으면 맞는 페이지로 다음 실행에서 app.py가 보낸다
     actor = Session.actor()
     try:
+        reading.ensure_can_process(study_uid, actor)  # 결과 영상을 만들기 전에 담당 판독의·판독 중인지 확인
         _, orig_stats, proc_stats = _render(sop_uid, gamma, roi, eq, clip, brightness, contrast, invert, window, unsharp)
-    except DicomStoreError as e:
+        ai_image, ctr = (_ai_result(sop_uid, gamma, eq, clip, brightness, contrast, invert, window, unsharp)
+                         if ai else (None, None))
+    except ReadingError as e:
+        _clear_reading_caches()
+        st.session_state.view_notice = ("error", e.message)
+        return
+    except (DicomStoreError, AIError) as e:
         st.session_state.view_notice = ("error", e.message)
         return
     except ValueError as e:
         st.session_state.view_notice = ("error", f"설정 오류: {e}")
         return
+    except GoogleAPIError:
+        st.session_state.view_notice = ("error", "데이터베이스에 연결하지 못했습니다. 잠시 후 다시 시도해주세요.")
+        return
+
+    params = {"equalize": eq, "clip_limit": round(clip, 3) if eq == "clahe" else None, "gamma": round(gamma, 2),
+              "brightness": brightness, "contrast": contrast, "invert": invert, "rotation": rotation,
+              "window": list(window) if window else None, "unsharp": list(unsharp) if unsharp is not None else None}
+    if ai:
+        params["ai"] = model_name()
 
     def stats(s):
-        return {k: round(float(s[k]), 4) for k in ("mean", "std", "variance")} if s else {}
+        return {k: round(float(s[k]), 4) for k in ("mean", "std", "variance")}
 
-    features = {**stats(proc_stats), "original": stats(orig_stats)} if proc_stats is not None else None
+    features = {**stats(proc_stats), "original": stats(orig_stats)} if proc_stats is not None else {}
+    if ctr:
+        features.update({k: ctr[k] for k in ("ctr", "heart_width", "thorax_width")})
 
+    # 1) AI를 적용했으면 결과 영상 저장. UID가 (원본 영상, 영상을 바꾸는 설정)으로 정해져 같은 설정은 '중복'으로 건너뛴다.
+    result_series_uid = result_sop_uid = None
+    image_saved = False
+    if ai:
+        settings_key = json.dumps({k: v for k, v in params.items() if k != "rotation"}, sort_keys=True)
+        try:
+            stored = store_derived_image(sop_uid, ai_image, actor, settings_key=settings_key,
+                                         description=_result_description(params), ai_model=model_name())
+        except DicomStoreError as e:
+            st.session_state.view_notice = ("error", e.message)
+            return
+        if stored["status"] == STATUS_ERROR:
+            st.session_state.view_notice = ("error", f"결과 영상을 저장하지 못했습니다. {stored['message']}")
+            return
+        result_series_uid, result_sop_uid = stored["series_uid"], stored["sop_uid"]
+        image_saved = stored["status"] == STATUS_SAVED
+        _series.clear()
+        _instances.clear()
+
+    # 2) 처리 이력 한 건. 같은 영상·설정·ROI·실행자의 기록은 한 번만 남는다.
     try:
         reading.record_processing(
             study_uid, actor, series_uid=series_uid, sop_uid=sop_uid,
-            algorithm=INTENSITY_ALGORITHM, version=INTENSITY_VERSION,
-            params={"equalize": eq, "clip_limit": round(clip, 3) if eq == "clahe" else None, "gamma": round(gamma, 2), "brightness": brightness, "contrast": contrast, "invert": invert, "rotation": rotation, "window": list(window) if window else None, "unsharp": list(unsharp) if unsharp is not None else None},
-            roi=roi, features=features,
+            algorithm=INTENSITY_AI_ALGORITHM if ai else INTENSITY_ALGORITHM,
+            version=f"{INTENSITY_VERSION}+{model_name()}" if ai else INTENSITY_VERSION,
+            params=params, roi=roi, features=features or None,
+            result_series_uid=result_series_uid, result_sop_uid=result_sop_uid,
         )
     except ReadingError as e:
         _clear_reading_caches()
-        st.session_state.view_notice = ("error", e.message)
+        if image_saved:
+            st.session_state.view_notice = ("warning", f"결과 영상은 새 시리즈로 저장했지만 처리 이력은 저장하지 못했습니다. ({e.message})")
+        else:
+            st.session_state.view_notice = ("error", e.message)
         return
-    _processing.clear()
-    st.session_state.view_notice = ("success", "처리 결과(평활화·감마·선명화·ROI·통계)를 처리 이력에 저장했습니다.")
+    _clear_reading_caches()
+    saved = "전처리 설정·AI 결과 영상(새 시리즈)·CTR·ROI 통계" if ai else "전처리 설정·ROI 통계"
+    st.session_state.view_notice = ("success", f"처리 결과({saved})를 한 번에 저장했습니다.")
 
 
 READING_DONE = {
@@ -693,578 +747,8 @@ def _load_processing(log):
     st.session_state.view_notice = ("info", f"처리 이력을 화면 {active + 1}에 불러왔습니다.")
 
 
-# 영상 표시 범위 조절
-def window_image(image, width, level):
-
-    low = level - width / 2
-    high = level + width / 2
-
-    result = np.clip(image, low, high)
-    result = (result - low) / width * 255
-
-    return result.astype(np.uint8)
-
-
-# 확대, 축소 및 이동
-def transform_image(image, zoom, pan_x, pan_y):
-
-    img = Image.fromarray(image)
-
-    canvas_size = 512
-
-    scale = min(
-        canvas_size / img.width,
-        canvas_size / img.height
-    ) * zoom
-
-    new_width = max(1, int(img.width * scale))
-    new_height = max(1, int(img.height * scale))
-
-    img = img.resize(
-        (new_width, new_height),
-        Image.Resampling.BILINEAR
-    )
-
-    canvas = Image.new(
-        "L",
-        (canvas_size, canvas_size),
-        0
-    )
-
-    x = (canvas_size - new_width) // 2 + pan_x
-    y = (canvas_size - new_height) // 2 + pan_y
-
-    canvas.paste(img, (x, y))
-
-    return canvas
-
-
-# 이전 및 다음 영상 이동
-def move_image(key, direction, total):
-
-    current = st.session_state.get(key, 0)
-
-    st.session_state[key] = max(
-        0,
-        min(current + direction, total - 1)
-    )
-
-
-# 영상 선택 및 이동
-def select_image(labels, key):
-
-    total = len(labels)
-
-    if total == 0:
-        st.info("등록된 영상이 없습니다.")
-        st.stop()
-
-    if (
-        key not in st.session_state
-        or st.session_state[key] >= total
-    ):
-        st.session_state[key] = 0
-
-    index = st.selectbox(
-        "영상 선택",
-        list(range(total)),
-        format_func=lambda i: labels[i],
-        key=key
-    )
-
-    return index
-
-
-# 로컬 DICOM 파일 불러오기
-def load_local_dicom():
-
-    uploaded_files = st.file_uploader(
-        "DICOM 파일 선택",
-        type=["dcm", "dicom"],
-        accept_multiple_files=True
-    )
-
-    if not uploaded_files:
-        st.info("DICOM 파일을 선택해주세요.")
-        st.stop()
-
-    labels = [
-        file.name
-        for file in uploaded_files
-    ]
-
-    # 파일 목록이 변경되면 영상 선택 상태도 변경
-    group_hash = hashlib.sha256()
-
-    for file in uploaded_files:
-        group_hash.update(file.name.encode())
-        group_hash.update(
-            hashlib.sha256(file.getvalue()).digest()
-        )
-
-    key = "local_" + group_hash.hexdigest()
-
-    index = select_image(labels, key)
-
-    uploaded_file = uploaded_files[index]
-
-    data = uploaded_file.getvalue()
-
-    ds = pydicom.dcmread(io.BytesIO(data))
-
-    file_id = (
-        "local",
-        hashlib.sha256(data).hexdigest()
-    )
-
-    return ds, file_id, index, len(labels), key
-
-
-# 테스트용 PACS 저장소
-def load_test_dicom():
-
-    st.caption("가상 환자 데이터입니다. 각 영상 선택에는 동일한 CT 예제 파일을 사용합니다.")
-
-    patients = {
-        "P001": {
-            "name": "테스트 환자 A",
-            "studies": [
-                "CT 검사 01",
-                "CT 검사 02"
-            ]
-        },
-        "P002": {
-            "name": "테스트 환자 B",
-            "studies": [
-                "CT 검사 03"
-            ]
-        }
-    }
-
-    search = st.text_input(
-        "환자 이름 또는 ID 검색",
-        key="test_search"
-    ).strip().lower()
-
-    filtered = [
-        key for key, value in patients.items()
-        if search in key.lower()
-        or search in value["name"].lower()
-    ]
-
-    if not filtered:
-        st.warning("검색 결과가 없습니다.")
-        st.stop()
-
-    patient = st.selectbox(
-        "환자 선택",
-        filtered,
-        format_func=lambda x:
-            f"{x} - {patients[x]['name']}"
-    )
-
-    study = st.selectbox(
-        "검사 선택",
-        patients[patient]["studies"],
-        key=f"test_study_{patient}"
-    )
-
-    series = st.selectbox(
-        "시리즈 선택",
-        ["Series 1", "Series 2"],
-        key=f"test_series_{patient}_{study}"
-    )
-
-    labels = [
-        "Image 1",
-        "Image 2",
-        "Image 3"
-    ]
-
-    key = (
-        f"test_image_{patient}_{study}_{series}"
-    )
-
-    index = select_image(labels, key)
-
-    ds = pydicom.dcmread(
-        get_testdata_file("CT_small.dcm")
-    )
-
-    file_id = (
-        "test",
-        patient,
-        study,
-        series,
-        index
-    )
-
-    st.success("테스트 영상 로드 완료")
-
-    return ds, file_id, index, len(labels), key
-
-
-def _educational_dicom_viewer(source):
-    # 화면을 3개의 영역으로 분리
-    left_panel, center_panel, right_panel = st.columns(
-        [1.1, 3.2, 1.1],
-        gap="medium"
-    )
-
-
-    # 왼쪽 패널: 환자 및 검사 선택
-    with left_panel:
-
-        st.subheader("환자 및 검사")
-
-        st.divider()
-
-        st.caption("비식별 교육용 DICOM 파일만 사용하세요. 저장소에 기록하지 않습니다.")
-        st.caption("AI 처리·판독·메모는 실제 PACS 워크리스트에서 사용할 수 있습니다.")
-
-        try:
-
-            if source == "로컬 파일":
-
-                ds, file_id, index, total, image_key = (
-                    load_local_dicom()
-                )
-
-            else:
-                ds, file_id, index, total, image_key = load_test_dicom()
-
-            raw = ds.pixel_array
-
-            if (
-                raw.ndim != 2
-                or ds.get("SamplesPerPixel", 1) != 1
-            ):
-                st.error(
-                    "단일 프레임 흑백 영상만 지원합니다."
-                )
-                st.stop()
-
-            image = apply_modality_lut(
-                raw, ds
-            ).astype(np.float32)
-
-        except FileNotFoundError:
-
-            st.error("DICOM 파일을 찾을 수 없습니다.")
-            st.stop()
-
-        except Exception:
-
-            st.error(
-                "영상을 불러오지 못했습니다. "
-                "파일 형식과 연결 상태를 확인해주세요."
-            )
-            st.stop()
-
-
-    # 기본 Window Width / Level 계산
-    min_val = float(np.min(image))
-    max_val = float(np.max(image))
-
-    default_width = max(max_val - min_val, 1.0)
-    default_level = (max_val + min_val) / 2
-
-
-    # 원본 표시 영상
-    original = window_image(
-        image,
-        default_width,
-        default_level
-    )
-
-    mono1 = (
-        ds.get("PhotometricInterpretation")
-        == "MONOCHROME1"
-    )
-
-    if mono1:
-        original = 255 - original
-
-
-    # 영상 조작 기본값
-    defaults = {
-        "demo_zoom": 1.0,
-        "demo_pan_x": 0,
-        "demo_pan_y": 0,
-        "demo_brightness": 0,
-        "demo_contrast": 1.0,
-        "demo_ww": default_width,
-        "demo_wl": default_level,
-        "demo_rotation": 0,
-        "demo_invert": False,
-        "demo_sharp_enabled": False,
-        "demo_sharp_radius": 2.0,
-        "demo_sharp_amount": 1.0,
-    }
-
-
-    # 새로운 영상 선택 시 초기화
-    if (
-        st.session_state.get("demo_viewer_file") != file_id
-        or any(
-            key not in st.session_state
-            for key in defaults
-        )
-    ):
-
-        st.session_state.demo_viewer_file = file_id
-
-        for key, value in defaults.items():
-            st.session_state[key] = value
-
-
-    # 화면 초기화
-    def reset_viewer():
-
-        for key, value in defaults.items():
-            st.session_state[key] = value
-
-
-    # 오른쪽 패널: 영상 조작
-    with right_panel:
-
-        st.subheader("영상 조작")
-
-        st.divider()
-
-        st.button(
-            "화면 초기화",
-            on_click=reset_viewer,
-            use_container_width=True
-        )
-
-        zoom = st.slider(
-            "확대 / 축소",
-            0.5, 8.0,
-            step=0.1,
-            key="demo_zoom"
-        )
-
-        pan_x = st.slider(
-            "좌우 이동",
-            -256, 256,
-            key="demo_pan_x"
-        )
-
-        pan_y = st.slider(
-            "상하 이동",
-            -256, 256,
-            key="demo_pan_y"
-        )
-
-        brightness = st.slider(
-            "밝기",
-            -100, 100,
-            key="demo_brightness"
-        )
-
-        contrast = st.slider(
-            "대비",
-            0.5, 3.0,
-            step=0.1,
-            key="demo_contrast"
-        )
-
-        st.divider()
-
-        st.markdown("**Window 설정**")
-
-        ww = st.number_input(
-            "Window Width",
-            min_value=1.0,
-            step=10.0,
-            key="demo_ww"
-        )
-
-        wl = st.number_input(
-            "Window Level",
-            step=10.0,
-            key="demo_wl"
-        )
-
-        st.divider()
-
-        rotation = st.selectbox(
-            "회전",
-            [0, 90, 180, 270],
-            key="demo_rotation"
-        )
-
-        invert = st.checkbox(
-            "흑백 반전",
-            key="demo_invert"
-        )
-        demo_sharp = st.checkbox("언샤프 마스킹 (선명화)", key="demo_sharp_enabled")
-        demo_radius = st.slider("블러 반경 (Radius)", 0.5, 5.0, step=0.5,
-                                key="demo_sharp_radius", disabled=not demo_sharp)
-        demo_amount = st.slider("선명화 강도 (Amount)", 0.0, 3.0, step=0.1,
-                                key="demo_sharp_amount", disabled=not demo_sharp)
-
-
-    # 영상 처리
-    processed = window_image(
-        image,
-        ww,
-        wl
-    )
-
-    if mono1:
-        processed = 255 - processed
-
-    processed = processed.astype(np.float32)
-
-
-    # 밝기 및 대비
-    processed = (
-        (processed - 127.5) * contrast
-        + 127.5
-        + brightness
-    )
-
-    processed = np.clip(
-        processed,
-        0,
-        255
-    ).astype(np.uint8)
-
-
-    # 회전
-    processed = np.rot90(
-        processed,
-        k=rotation // 90
-    )
-
-
-    # 흑백 반전
-    if invert:
-        processed = 255 - processed
-    if demo_sharp:
-        processed = np.asarray(apply_unsharp_mask(Image.fromarray(processed),
-                                                   radius=demo_radius, amount=demo_amount))
-
-
-    # 확대, 축소 및 이동
-    processed_view = transform_image(
-        processed,
-        zoom,
-        pan_x,
-        pan_y
-    )
-
-
-    # 원본 영상 유지
-    original_view = transform_image(
-        original,
-        1.0,
-        0,
-        0
-    )
-
-
-    # 중앙 패널: 의료 영상 표시
-    with center_panel:
-
-        st.subheader("의료 영상 비교")
-
-        st.divider()
-
-        original_col, processed_col = st.columns(2)
-
-        with original_col:
-
-            st.markdown("**원본 영상**")
-
-            st.image(
-                original_view,
-                use_container_width=True
-            )
-
-        with processed_col:
-
-            st.markdown("**조작 결과**")
-
-            st.image(
-                processed_view,
-                use_container_width=True
-            )
-
-        st.divider()
-
-        # 이전 및 다음 영상 이동
-        prev_col, count_col, next_col = st.columns(
-            [1, 1, 1]
-        )
-
-        with prev_col:
-
-            st.button(
-                "◀ 이전 영상",
-                on_click=move_image,
-                args=(image_key, -1, total),
-                disabled=(index == 0),
-                use_container_width=True
-            )
-
-        with count_col:
-
-            st.markdown(
-                f"<div style='text-align:center;"
-                f"font-size:20px;'>"
-                f"{index + 1} / {total}</div>",
-                unsafe_allow_html=True
-            )
-
-        with next_col:
-
-            st.button(
-                "다음 영상 ▶",
-                on_click=move_image,
-                args=(image_key, 1, total),
-                disabled=(index == total - 1),
-                use_container_width=True
-            )
-
-        st.divider()
-
-        # 영상 정보
-        st.subheader("영상 정보")
-
-        info1, info2, info3 = st.columns(3)
-
-        info1.metric(
-            "촬영 종류",
-            ds.get("Modality", "Unknown")
-        )
-
-        info2.metric(
-            "영상 너비",
-            ds.get("Columns", 0)
-        )
-
-        info3.metric(
-            "영상 높이",
-            ds.get("Rows", 0)
-        )
-
-        st.caption(
-            "교육용 의료 영상 뷰어 — 실제 진단용이 아닙니다."
-        )
-
 # ================================================================ 워크리스트 화면
 if st.session_state.viewer_patient is None:
-    source = st.radio(
-        "영상 불러오기 방식",
-        ["PACS 저장소 (실제) · 워크리스트", "로컬 파일", "PACS 저장소 (테스트)"],
-        horizontal=True, key="viewer_source",
-    )
-    if source != "PACS 저장소 (실제) · 워크리스트":
-        _educational_dicom_viewer(source)
-        st.stop()
     try:
         studies = _studies()
     except GoogleAPIError:
@@ -1563,6 +1047,7 @@ else:
             st.session_state.pan_x = st.session_state.pan_y = None
             st.session_state.pop("window_bound", None)
             active_vp["window"] = None
+            active_vp["ai"] = False
             (st.session_state.roi_x1, st.session_state.roi_y1,
              st.session_state.roi_x2, st.session_state.roi_y2) = _default_roi(width, height)
         if "roi_x1" not in st.session_state:
@@ -1580,6 +1065,7 @@ else:
                 for name, default in (("brightness", 0), ("contrast", 1.0), ("invert", False), ("rotation", 0)):
                     st.session_state[f"extra_{name}"] = default
                 active_vp["window"] = None
+                active_vp["ai"] = False
                 st.session_state.roi_enabled = False
                 st.session_state.pop("window_bound", None)
                 st.session_state.gamma_val = 1.0
@@ -1593,20 +1079,23 @@ else:
                 st.rerun()
         with col_ai:
             current_series = series_by_uid.get(series_uid) or study_series_by_uid[series_uid]
-            if current_series.get("derived_from"):
+            ai_on = active_vp.get("ai", False)
+            if ai_on:
+                ai_disabled, ai_help = False, "AI 미리 보기를 해제합니다. (저장한 결과는 그대로 남습니다)"
+            elif current_series.get("derived_from"):
                 ai_disabled, ai_help = True, "AI 결과 영상입니다."
             elif not ai_supports(current_series.get("modality")):
                 ai_disabled, ai_help = True, f"흉부 X-ray({'/'.join(AI_MODALITIES)}) 영상만 AI 분할 을 지원합니다."
             elif not _can_process(study_uid):
                 ai_disabled, ai_help = True, "판독을 시작한(내가 판독 중인) 검사에서만 AI 처리를 할 수 있습니다."
             else:
-                ai_disabled, ai_help = False, "활성 화면 영상의 폐·심장을 AI로 분할해 같은 검사의 새 시리즈로 저장합니다."
+                ai_disabled, ai_help = False, ("활성 화면 영상(전처리 포함)의 폐·심장을 AI로 분할해 미리 보여 줍니다. "
+                                               "저장은 '결과 저장'에서 전처리 설정과 함께 합니다.")
             st.button(
-                "AI 처리",
-                on_click=_run_ai,
-                args=(study_uid, series_uid, sop_uid),
+                "AI 해제" if ai_on else "AI 처리",
+                on_click=_toggle_ai,
                 disabled=ai_disabled,
-                type="primary",
+                type="secondary" if ai_on else "primary",
                 help=ai_help,
                 use_container_width=True,
             )
@@ -1728,20 +1217,22 @@ else:
                 "결과 저장",
                 on_click=_save_result,
                 args=(study_uid, series_uid, sop_uid, active_vp["gamma"], active_vp["roi"],
-                      active_vp["eq"], active_vp["clip"], brightness, contrast, invert, rotation, window, unsharp),
+                      active_vp["eq"], active_vp["clip"], brightness, contrast, invert, rotation, window, unsharp,
+                      active_vp.get("ai", False)),
                 disabled=not can_save,
-                help="활성 화면의 평활화·감마·선명화 설정과 ROI 통계를 처리 이력에 저장합니다." if can_save
+                help="활성 화면에 누적된 처리(전처리 설정, AI 결과 영상·CTR)와 ROI 통계를 한 번에 저장합니다." if can_save
                 else "판독을 시작한(내가 판독 중인) 검사에서만 처리 결과를 저장할 수 있습니다.",
                 use_container_width=True,
             )
 
 # ---------------------------------------------------------------- 분할 뷰어 (레이아웃에 따라 1~4칸)
 active_stats = None  # (원본 ROI 통계, 보정 ROI 통계) 또는 오류 문자열
+ai_preview, preview_ctr = False, None  # 활성 화면에 AI 미리 보기가 적용됐는지와 그 CTR (저장 전)
 with image_area:
     notice = st.session_state.pop("view_notice", None)
     if notice:
         kind, message = notice
-        {"error": st.error, "info": st.info, "success": st.success}[kind](message)
+        {"error": st.error, "warning": st.warning, "info": st.info, "success": st.success}[kind](message)
 
     # 보이는 칸만 그린다. 숨겨진 칸의 영상·설정은 그대로 두었다가 레이아웃을 다시 넓히면 보여 준다.
     layout_rows, layout_cols = LAYOUTS[st.session_state.vp_layout_last]
@@ -1777,7 +1268,8 @@ with image_area:
                 shown, orig_stats, proc_stats = _display(vp["sop_uid"], vp["gamma"], vp["roi"], eq_i,
                                                          vp.get("clip", DEFAULT_CLIP), zoom_i, vp.get("center"),
                                                          marks, vp.get("brightness", 0), vp.get("contrast", 1.0),
-                                                         vp.get("invert", False), vp.get("rotation", 0), vp.get("window"), vp.get("unsharp"))
+                                                         vp.get("invert", False), vp.get("rotation", 0), vp.get("window"), vp.get("unsharp"),
+                                                         vp.get("ai", False))
             except DicomStoreError as e:
                 st.error(e.message)
                 if i == active:
@@ -1788,6 +1280,14 @@ with image_area:
                 if i == active:
                     active_stats = f"설정 오류: {e}"
                 continue
+            except AIError as e:
+                # AI를 켠 뒤 바꾼 전처리 설정에서 분할이 실패하면 미리 보기를 끈다
+                # (실패는 캐시되지 않으므로 켜 두면 다시 그릴 때마다 모델을 다시 돌리게 된다)
+                vp["ai"] = False
+                st.session_state.view_notice = ("error", f"화면 {i + 1}: {e.message} AI 미리 보기를 해제했습니다.")
+                st.rerun()
+            if i == active and vp.get("ai"):
+                ai_preview, preview_ctr = True, _ai_result(vp["sop_uid"], *_settings(vp))[1]  # 위에서 계산해 캐시됨
             caption = f"gamma = {vp['gamma']:.1f}"
             if eq_i != "none":
                 caption = f"{EQ_NAMES[eq_i]}" + (f" (clip {vp['clip']:.3f})" if eq_i == "clahe" else "") + ", " + caption
@@ -1801,6 +1301,8 @@ with image_area:
                 caption += f", 밝기 {vp.get('brightness', 0)}, 대비 {vp.get('contrast', 1.0):.1f},  회전 {vp.get('rotation', 0)}°"
                 if vp.get("invert"):
                     caption += ", 반전"
+            if vp.get("ai"):
+                caption += ", AI 폐·심장 분할 (저장 전 미리 보기)"
             if vp["roi"]:
                 caption += ", 빨간색 사각형: ROI"
             if marks:
@@ -1833,9 +1335,11 @@ with info_area:
 # ---------------------------------------------------------------- 분석 결과 (활성 화면)
 # ROI 통계와 히스토그램은 중앙 탭에 표시한다.
 with analysis_area:
-    active_ctr = ctr_by_result_sop.get(active_vp["sop_uid"])
+    active_ctr = preview_ctr if ai_preview else ctr_by_result_sop.get(active_vp["sop_uid"])
+    if ai_preview and active_ctr is None:
+        st.caption("AI 미리 보기: CTR을 잴 수 없습니다 (폐 양쪽 또는 심장 영역이 충분히 잡히지 않음).")
     if active_ctr:
-        st.metric("CTR (심흉곽비)", f"{active_ctr['ctr']:.2f}",
+        st.metric("CTR (심흉곽비, 저장 전)" if ai_preview else "CTR (심흉곽비)", f"{active_ctr['ctr']:.2f}",
                   help="심장 최대 가로폭 / 흉곽 최대 가로폭. 0.5 초과 시 심비대 의심 기준 (교육용 참고값, 진단 아님)")
         st.caption(f"심장 {active_ctr['heart_width']}px / 흉곽 {active_ctr['thorax_width']}px · "
                    "영상의 자홍선: 심장 폭, 하늘색선: 흉곽 폭")
@@ -2099,7 +1603,7 @@ with tab_proc:
         st.error("처리 이력을 불러오지 못했습니다.")
     else:
         if not logs:
-            st.caption("저장된 처리 이력이 없습니다. 판독 중인 검사에서 '결과 저장' 또는 'AI 처리'를 하면 남습니다.")
+            st.caption("저장된 처리 이력이 없습니다. 판독 중인 검사에서 '결과 저장'을 하면 남습니다.")
         else:
             def _proc_row(log):
                 se = series_by_uid.get(log.get("series_uid"))

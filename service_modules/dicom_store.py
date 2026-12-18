@@ -1,6 +1,6 @@
 """DICOM 저장·조회: 파일은 서버 로컬 디스크에, 메타데이터는 Firestore에 저장한다.
 
-업로드(store_dicom_files), 뷰어 조회(list_*, load_instance_image), AI 결과 저장(store_derived_image).
+업로드(store_dicom_files), 뷰어 조회(list_*, load_instance_image), 처리 결과 영상 저장(store_derived_image).
 
 디스크  : {dicom_root}/{StudyInstanceUID}/{SeriesInstanceUID}/{SOPInstanceUID}.dcm
 Firestore (문서 저장은 db.py가 맡는다):
@@ -324,7 +324,7 @@ def load_window_image(sop_uid, width, level):
     return Image.fromarray(result.astype(np.uint8))
 
 
-# ---------------------------------------------------------------- 파생 영상 저장 (AI 결과)
+# ---------------------------------------------------------------- 파생 영상 저장 (처리 결과: 전처리 + AI)
 
 # 원본에서 그대로 복사할 환자·검사 태그 (같은 검사에 묶이도록)
 _COPIED_TAGS = (
@@ -332,7 +332,7 @@ _COPIED_TAGS = (
     "StudyInstanceUID", "StudyDate", "StudyTime", "StudyID",
     "AccessionNumber", "StudyDescription", "ReferringPhysicianName",
 )
-DERIVED_SERIES_OFFSET = 1000  # AI 시리즈 번호 = 1000 + 원본 시리즈 번호 (목록에서 원본 뒤로 정렬)
+DERIVED_SERIES_OFFSET = 1000  # 결과 시리즈 번호 = 1000 + 원본 시리즈 번호 (목록에서 원본 뒤로 정렬)
 
 
 def _secondary_capture(source, image, series_uid, sop_uid, series_number, description):
@@ -390,12 +390,16 @@ def _secondary_capture(source, image, series_uid, sop_uid, series_number, descri
     return buffer.getvalue()
 
 
-def store_derived_image(source_sop_uid, image, actor, model_name):
-    """AI 결과 이미지를 원본과 같은 검사의 새 시리즈로 저장하고 store_dicom 결과(dict)를 반환한다.
+MAX_DESCRIPTION_LENGTH = 64  # SeriesDescription(LO) 최대 길이
 
-    - 시리즈 UID는 (원본 시리즈, 모델)로, 영상 UID는 (원본 영상, 모델)로 정해진다.
-      → 같은 원본 시리즈의 결과는 한 AI 시리즈에 모이고, 같은 영상을 다시 돌리면 '중복'으로 건너뛴다.
-      → 모델이 바뀌면 다른 시리즈가 되도록 model_name에 버전까지 넣을 것.
+
+def store_derived_image(source_sop_uid, image, actor, *, settings_key, description, ai_model=None):
+    """처리 결과 이미지를 원본과 같은 검사의 새 시리즈로 저장하고 store_dicom 결과(dict)를 반환한다.
+
+    - 시리즈 UID는 (원본 시리즈, settings_key)로, 영상 UID는 (원본 영상, settings_key)로 정해진다.
+      → 같은 영상을 같은 설정으로 다시 저장하면 '중복'으로 건너뛰고, 설정이 다르면 다른 시리즈가 된다.
+      → settings_key에는 결과 영상을 바꾸는 설정(전처리 파라미터, AI 모델 버전)을 모두 넣을 것.
+    - description: 시리즈 설명 (ASCII 권장, 64자에서 자른다)
     - series.derived_from / instances.source_sop_uid 로 원본과 연결해 둔다.
     """
     source_doc, path = _instance_file(source_sop_uid)
@@ -405,16 +409,16 @@ def store_derived_image(source_sop_uid, image, actor, model_name):
         raise DicomStoreError("원본 DICOM 파일을 읽을 수 없습니다.")
 
     source_series_uid = source_doc.get("series_uid") or _text(source, "SeriesInstanceUID")
-    series_uid = generate_uid(entropy_srcs=["ai-series", source_series_uid, model_name])
-    sop_uid = generate_uid(entropy_srcs=["ai-instance", source_sop_uid, model_name])
+    series_uid = generate_uid(entropy_srcs=["derived-series", source_series_uid, settings_key])
+    sop_uid = generate_uid(entropy_srcs=["derived-instance", source_sop_uid, settings_key])
     series_number = DERIVED_SERIES_OFFSET + (_int(source, "SeriesNumber") or 0)
-    description = f"AI {model_name}"
+    description = description[:MAX_DESCRIPTION_LENGTH]
 
     data = _secondary_capture(source, image, series_uid, sop_uid, series_number, description)
     return store_dicom(
         data,
-        f"AI_{source_sop_uid}.dcm",
+        f"RESULT_{source_sop_uid}.dcm",
         actor,
-        series_extra={"derived_from": source_series_uid, "ai_model": model_name},
+        series_extra={"derived_from": source_series_uid, "ai_model": ai_model},
         instance_extra={"source_sop_uid": source_sop_uid},
     )
