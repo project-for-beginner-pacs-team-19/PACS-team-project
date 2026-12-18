@@ -138,7 +138,7 @@ uv run python -m unittest discover -s tests
 4. 첫 `AI 처리` 전에 모델 가중치 다운로드(약 750MB)가 가능한 디스크·네트워크인지 확인
 5. 복구: 프로세스 재시작만으로 복구됨 (영상은 `dicom_root`, 기록은 Firestore에 영구 저장)
 
-- 서비스 URL: <!-- TODO -->
+- 서비스 URL: (http://s.jedutools.io:52239/)
 
 ## 데이터 출처
 • Data Source: RSNA Pneumonia Detection Challenge (RSNA / NIH Clinical Center)
