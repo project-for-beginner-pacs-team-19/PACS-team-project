@@ -1,6 +1,9 @@
-"""AI 처리: OpenCXR로 흉부 X-ray의 폐·심장을 분할하고, 결과를 같은 검사의 새 시리즈(DICOM)로 저장한다.
+"""AI 처리: OpenCXR로 흉부 X-ray의 폐·심장을 분할하고 CTR을 잰다. 저장은 하지 않는다.
 
-결과 영상 = 원본(흑백) 위에 폐(초록)·심장(주황) 영역을 반투명으로 칠하고 경계선을 그린 RGB 영상
+입력 영상은 원본이 아니라 뷰어에서 전처리(명암 보정·선명화)까지 적용한 영상일 수 있다.
+결과는 뷰어의 '결과 저장'에서 전처리 설정과 함께 한 번에 저장한다 (views/viewer.py _save_result).
+
+결과 영상 = 입력 영상(흑백) 위에 폐(초록)·심장(주황) 영역을 반투명으로 칠하고 경계선을 그린 RGB 영상
           + CTR(심흉곽비) 측정선(심장 최대 가로폭: 자홍, 흉곽 최대 가로폭: 하늘색)과 값.
 
 CTR = 심장 최대 가로폭 / 흉곽(폐 바깥쪽 경계 사이) 최대 가로폭. 분할 마스크로 계산한 교육용 참고값이다.
@@ -21,7 +24,6 @@ from PIL import Image, ImageDraw, ImageFont
 from scipy.ndimage import binary_erosion
 
 from service_modules import db
-from service_modules.dicom_store import load_instance_image, store_derived_image
 
 # 흉부 X-ray(정면) 전용 모델이므로 CR/DX 영상에만 돌린다.
 SUPPORTED_MODALITIES = ("CR", "DX")
@@ -143,12 +145,18 @@ def _draw_ctr(image, ctr):
 
 
 def process(image):
-    """원본 영상(PIL) → (폐·심장 분할 오버레이 + CTR 측정선 영상(PIL RGB), CTR 측정값 dict 또는 None)."""
+    """영상(PIL) → (폐·심장 분할 오버레이 + CTR 측정선 영상(PIL RGB), CTR 측정값 dict 또는 None).
+
+    영역을 찾지 못하거나 모델 내부 오류가 나면 AIError.
+    """
     gray = np.asarray(image.convert("L"))
-    models = _load_models()
-    with _run_lock:
-        lung = _segment(models["lung"], gray)
-        heart = _segment(models["heart"], gray)
+    try:
+        models = _load_models()
+        with _run_lock:
+            lung = _segment(models["lung"], gray)
+            heart = _segment(models["heart"], gray)
+    except Exception as e:  # 모델 내부 오류가 뷰어 전체를 깨뜨리지 않게
+        raise AIError(f"AI 처리 중 오류가 발생했습니다. ({type(e).__name__})")
     if not lung.any() and not heart.any():
         raise AIError("폐·심장 영역을 찾지 못했습니다. 흉부 정면 X-ray인지 확인해주세요.")
     overlay = _overlay(gray, [(lung, LUNG_COLOR), (heart, HEART_COLOR)])
@@ -166,22 +174,9 @@ def _modality_of(sop_uid):
     return series.get("modality") if series else None
 
 
-def run_on_instance(sop_uid, actor):
-    """영상 하나를 AI 처리하고 저장 결과(dict, dicom_store.store_dicom 형식)에 "ctr"(측정값 또는 None)을 더해 반환한다.
-
-    모델 미설치·지원하지 않는 영상·모델 오류는 AIError, 저장소 문제는 DicomStoreError.
-    """
+def check_supported(sop_uid):
+    """이 영상에 AI를 돌릴 수 있는지 확인한다. 모델 미설치·지원하지 않는 영상이면 AIError."""
     if not is_ready():
         raise AIError("AI 모델(opencxr)이 설치되어 있지 않습니다.")
     if not supports(_modality_of(sop_uid)):
         raise AIError(f"흉부 X-ray({'/'.join(SUPPORTED_MODALITIES)}) 영상만 AI 분할을 지원합니다.")
-
-    source = load_instance_image(sop_uid)
-    try:
-        result, ctr = process(source.copy())  # 캐시된 원본 이미지를 바꾸지 못하게 복사본을 넘긴다
-    except AIError:
-        raise
-    except Exception as e:  # 모델 내부 오류가 뷰어 전체를 깨뜨리지 않게
-        raise AIError(f"AI 처리 중 오류가 발생했습니다. ({type(e).__name__})")
-
-    return {**store_derived_image(sop_uid, result, actor, model_name()), "ctr": ctr}

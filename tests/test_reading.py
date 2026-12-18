@@ -168,7 +168,7 @@ class TestReportNotesAndProcessing(ReadingTestBase):
                          [("우상엽 결절 확인 필요", "1.2.3.4", "docA")])
 
     def _record(self, who=DOC_A, gamma=0.5, roi=(0, 0, 10, 10)):
-        reading.record_processing(
+        return reading.record_processing(
             STUDY, who, series_uid="1.2.3.1", sop_uid="1.2.3.1.1", algorithm="gamma", version="1",
             params={"gamma": gamma}, roi=roi, features={"mean": 1.0, "std": 2.0, "variance": 4.0},
         )
@@ -189,6 +189,15 @@ class TestReportNotesAndProcessing(ReadingTestBase):
         self._record(gamma=0.6)  # 설정이 다르면 새 기록
         self._record(roi=(1, 1, 10, 10))
         self.assertEqual(len(reading.list_processing(STUDY)), 3)
+
+    def test_discard_removes_only_own_record(self):
+        log_id = self._record()
+        self.assertDenied(reading.discard_processing, log_id, DOC_B, contains="본인")
+        self.assertEqual(len(reading.list_processing(STUDY)), 1)
+        reading.discard_processing(log_id, DOC_A)
+        self.assertEqual(reading.list_processing(STUDY), [])
+        reading.discard_processing(log_id, DOC_A)  # 이미 없으면 조용히 넘어간다
+        self._record()  # 지운 뒤에는 같은 설정으로 다시 저장할 수 있다
 
     def test_processing_only_by_current_reader(self):
         self.assertDenied(self._record, DOC_B)

@@ -19,7 +19,7 @@
     studies/{study_uid}/annotations/*       label, text, series_uid, sop_uid, roi, deleted, actor_uid, actor_email, at,
                                             deleted_by, deleted_at
     series/{series_uid}                     study_uid, modality, series_number, description, num_instances,
-                                            created_at, updated_at (+ AI 결과: derived_from, ai_model)
+                                            created_at, updated_at (+ 처리 결과: derived_from, ai_model)
     instances/{sop_uid}                     study_uid, series_uid, patient_key, instance_number, rows, columns,
                                             storage_path, original_filename, uploaded_by, uploaded_at
                                             (+ AI 결과: source_sop_uid)
@@ -317,6 +317,17 @@ def processing_log_exists(log_id, tx=None):
 
 def add_processing_log(tx, log_id, record):
     tx.set(get_db().collection(PROCESSING_LOGS).document(log_id), {**record, "at": _NOW})
+
+
+def get_processing_log(log_id):
+    snap = get_db().collection(PROCESSING_LOGS).document(log_id).get()
+    if not snap.exists:
+        return None
+    return {"id": snap.id, **(snap.to_dict() or {})}
+
+
+def delete_processing_log(log_id):
+    get_db().collection(PROCESSING_LOGS).document(log_id).delete()
 
 
 def list_processing_logs(study_uid):
