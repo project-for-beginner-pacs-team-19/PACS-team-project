@@ -319,6 +319,17 @@ def add_processing_log(tx, log_id, record):
     tx.set(get_db().collection(PROCESSING_LOGS).document(log_id), {**record, "at": _NOW})
 
 
+def get_processing_log(log_id):
+    snap = get_db().collection(PROCESSING_LOGS).document(log_id).get()
+    if not snap.exists:
+        return None
+    return {"id": snap.id, **(snap.to_dict() or {})}
+
+
+def delete_processing_log(log_id):
+    get_db().collection(PROCESSING_LOGS).document(log_id).delete()
+
+
 def list_processing_logs(study_uid):
     query = get_db().collection(PROCESSING_LOGS).where("study_uid", "==", study_uid)
     return [{"id": doc.id, **(doc.to_dict() or {})} for doc in query.stream()]

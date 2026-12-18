@@ -21,8 +21,8 @@ from service_modules.reading import (
 )
 from service_modules.dicom_store import (
     STATUS_ERROR,
-    STATUS_SAVED,
     DicomStoreError,
+    derived_uids,
     list_instances,
     list_recent_studies,
     list_series,
@@ -234,19 +234,33 @@ def _display(sop_uid, gamma, roi, eq, clip, zoom, center, marks=(), brightness=0
     shown, orig_stats, proc_stats = _render(sop_uid, gamma, roi, eq, clip, brightness, contrast, invert, window, unsharp, ai)
     if marks:
         shown = _draw_marks(shown, marks)
-    width, height = shown.size
+    return _zoom_view(shown, zoom, center, rotation), orig_stats, proc_stats
+
+
+@st.cache_data(max_entries=32, show_spinner=False)
+def _original_view(sop_uid, zoom, center, rotation):
+    """비교 모드의 원본 패널. 조작 결과와 같은 배율·중심·회전으로 보여 같은 부위를 비교하게 한다."""
+    return _zoom_view(load_instance_image(sop_uid), zoom, center, rotation)
+
+
+def _zoom_view(image, zoom, center, rotation):
+    """배율·중심에 맞춰 잘라 확대하고 회전한 표시 영상.
+
+    center: (cx, cy) 원본 영상 좌표, None이면 영상 가운데
+    """
+    width, height = image.size
     view_w, view_h = _view_size(width, zoom), _view_size(height, zoom)
     cx, cy = center or (None, None)
     if zoom == 1.0 and (cx, cy) in ((None, None), (width // 2, height // 2)):
-        return shown.rotate(rotation, expand=True), orig_stats, proc_stats
+        return image.rotate(rotation, expand=True)
     left = _clamp_center(cx, width, view_w) - view_w // 2
     top = _clamp_center(cy, height, view_h) - view_h // 2
-    crop = shown.crop((left, top, left + view_w, top + view_h))
+    crop = image.crop((left, top, left + view_w, top + view_h))
     # 잘라낸 영역이 화면보다 작으면 브라우저가 흐리게 늘리지 않도록 미리 키운다 (긴 변 ZOOM_OUTPUT px)
     scale = ZOOM_OUTPUT / max(view_w, view_h)
     if scale != 1:
         crop = crop.resize((max(1, round(view_w * scale)), max(1, round(view_h * scale))), Image.Resampling.BICUBIC)
-    return crop.rotate(rotation, expand=True), orig_stats, proc_stats
+    return crop.rotate(rotation, expand=True)
 
 
 def _comparison_canvas(image):
@@ -593,28 +607,16 @@ def _save_result(study_uid, series_uid, sop_uid, gamma, roi, eq, clip, brightnes
     if ctr:
         features.update({k: ctr[k] for k in ("ctr", "heart_width", "thorax_width")})
 
-    # 1) AI를 적용했으면 결과 영상 저장. UID가 (원본 영상, 영상을 바꾸는 설정)으로 정해져 같은 설정은 '중복'으로 건너뛴다.
-    result_series_uid = result_sop_uid = None
-    image_saved = False
+    # 결과 영상 UID는 (원본 영상, 영상을 바꾸는 설정)으로 정해지므로 저장 전에 알 수 있다.
+    result_series_uid = result_sop_uid = settings_key = None
     if ai:
         settings_key = json.dumps({k: v for k, v in params.items() if k != "rotation"}, sort_keys=True)
-        try:
-            stored = store_derived_image(sop_uid, ai_image, actor, settings_key=settings_key,
-                                         description=_result_description(params), ai_model=model_name())
-        except DicomStoreError as e:
-            st.session_state.view_notice = ("error", e.message)
-            return
-        if stored["status"] == STATUS_ERROR:
-            st.session_state.view_notice = ("error", f"결과 영상을 저장하지 못했습니다. {stored['message']}")
-            return
-        result_series_uid, result_sop_uid = stored["series_uid"], stored["sop_uid"]
-        image_saved = stored["status"] == STATUS_SAVED
-        _series.clear()
-        _instances.clear()
+        result_series_uid, result_sop_uid = derived_uids(series_uid, sop_uid, settings_key)
 
-    # 2) 처리 이력 한 건. 같은 영상·설정·ROI·실행자의 기록은 한 번만 남는다.
+    # 1) 처리 이력 한 건 (권한·상태 확인과 중복 거절이 여기서 일어나므로 영상보다 먼저).
+    #    같은 영상·설정·ROI·실행자의 기록은 한 번만 남는다.
     try:
-        reading.record_processing(
+        log_id = reading.record_processing(
             study_uid, actor, series_uid=series_uid, sop_uid=sop_uid,
             algorithm=INTENSITY_AI_ALGORITHM if ai else INTENSITY_ALGORITHM,
             version=f"{INTENSITY_VERSION}+{model_name()}" if ai else INTENSITY_VERSION,
@@ -623,11 +625,29 @@ def _save_result(study_uid, series_uid, sop_uid, gamma, roi, eq, clip, brightnes
         )
     except ReadingError as e:
         _clear_reading_caches()
-        if image_saved:
-            st.session_state.view_notice = ("warning", f"결과 영상은 새 시리즈로 저장했지만 처리 이력은 저장하지 못했습니다. ({e.message})")
-        else:
-            st.session_state.view_notice = ("error", e.message)
+        st.session_state.view_notice = ("error", e.message)
         return
+
+    # 2) AI를 적용했으면 결과 영상 저장. 이미 있는 영상(같은 설정)은 '중복'으로 건너뛴다.
+    #    저장에 실패하면 1)의 이력을 지워 영상 없는 이력이 남지 않게 한다.
+    if ai:
+        try:
+            stored = store_derived_image(sop_uid, ai_image, actor, settings_key=settings_key,
+                                         description=_result_description(params), ai_model=model_name())
+            failure = f"결과 영상을 저장하지 못했습니다. {stored['message']}" if stored["status"] == STATUS_ERROR else None
+        except DicomStoreError as e:
+            failure = e.message
+        if failure:
+            try:
+                reading.discard_processing(log_id, actor)
+                failure += " 처리 이력도 저장하지 않았습니다."
+            except ReadingError as e:
+                failure += f" ({e.message})"
+            _clear_reading_caches()
+            st.session_state.view_notice = ("error", failure)
+            return
+        _series.clear()
+        _instances.clear()
     _clear_reading_caches()
     saved = "전처리 설정·AI 결과 영상(새 시리즈)·CTR·ROI 통계" if ai else "전처리 설정·ROI 통계"
     st.session_state.view_notice = ("success", f"처리 결과({saved})를 한 번에 저장했습니다.")
@@ -1312,7 +1332,8 @@ with image_area:
                 with original_col:
                     st.markdown("**원본 영상**")
                     try:
-                        st.image(_comparison_canvas(load_instance_image(vp["sop_uid"])), use_container_width=True)
+                        original_view = _original_view(vp["sop_uid"], zoom_i, vp.get("center"), vp.get("rotation", 0))
+                        st.image(_comparison_canvas(original_view), use_container_width=True)
                     except DicomStoreError as e:
                         st.error(e.message)
                 with processed_col:

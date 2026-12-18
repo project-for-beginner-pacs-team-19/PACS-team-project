@@ -393,6 +393,12 @@ def _secondary_capture(source, image, series_uid, sop_uid, series_number, descri
 MAX_DESCRIPTION_LENGTH = 64  # SeriesDescription(LO) 최대 길이
 
 
+def derived_uids(source_series_uid, source_sop_uid, settings_key):
+    """처리 결과의 (시리즈 UID, 영상 UID). 같은 원본·설정이면 항상 같다 (저장 전에 이력에 먼저 기록할 수 있게)."""
+    return (generate_uid(entropy_srcs=["derived-series", source_series_uid, settings_key]),
+            generate_uid(entropy_srcs=["derived-instance", source_sop_uid, settings_key]))
+
+
 def store_derived_image(source_sop_uid, image, actor, *, settings_key, description, ai_model=None):
     """처리 결과 이미지를 원본과 같은 검사의 새 시리즈로 저장하고 store_dicom 결과(dict)를 반환한다.
 
@@ -409,8 +415,7 @@ def store_derived_image(source_sop_uid, image, actor, *, settings_key, descripti
         raise DicomStoreError("원본 DICOM 파일을 읽을 수 없습니다.")
 
     source_series_uid = source_doc.get("series_uid") or _text(source, "SeriesInstanceUID")
-    series_uid = generate_uid(entropy_srcs=["derived-series", source_series_uid, settings_key])
-    sop_uid = generate_uid(entropy_srcs=["derived-instance", source_sop_uid, settings_key])
+    series_uid, sop_uid = derived_uids(source_series_uid, source_sop_uid, settings_key)
     series_number = DERIVED_SERIES_OFFSET + (_int(source, "SeriesNumber") or 0)
     description = description[:MAX_DESCRIPTION_LENGTH]
 

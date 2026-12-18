@@ -312,6 +312,7 @@ def record_processing(study_uid, actor, *, series_uid, sop_uid, algorithm, versi
 
     같은 영상·알고리즘·버전·파라미터·ROI·실행자의 기록은 한 번만 저장한다 (연속 클릭 등 중복 방지).
     roi: (x1, y1, x2, y2) 또는 None, features: {"mean", "std", "variance", ...} 또는 None
+    반환: 처리 이력 id (결과 영상 저장이 실패하면 discard_processing으로 되돌릴 때 쓴다)
     """
     record = {
         "study_uid": study_uid,
@@ -334,6 +335,21 @@ def record_processing(study_uid, actor, *, series_uid, sop_uid, algorithm, versi
             raise ReadingError("이미 같은 설정으로 저장된 처리 결과입니다.")
         db.add_processing_log(tx, log_id, {**record, **_actor_fields(actor)})
     _transaction(work)
+    return log_id
+
+
+def discard_processing(log_id, actor):
+    """방금 남긴 처리 이력을 지운다. 이력을 먼저 남긴 뒤 결과 영상 저장이 실패했을 때만 쓴다
+    (영상이 없는 이력이 남지 않게). 본인이 남긴 이력만 지울 수 있다."""
+    try:
+        log = db.get_processing_log(log_id)
+        if log is None:
+            return
+        if log.get("actor_uid") != actor.uid:
+            raise ReadingError("본인이 남긴 처리 이력만 지울 수 있습니다.")
+        db.delete_processing_log(log_id)
+    except (google_exceptions.GoogleAPICallError, google_exceptions.RetryError):
+        raise ReadingError("저장하지 못한 결과의 처리 이력을 지우지 못했습니다. 처리 이력에서 확인해주세요.")
 
 
 def ensure_can_process(study_uid, actor):
