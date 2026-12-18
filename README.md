@@ -139,14 +139,18 @@ uv run python -m unittest discover -s tests
 5. 복구: 프로세스 재시작만으로 복구됨 (영상은 `dicom_root`, 기록은 Firestore에 영구 저장)
 
 - 서비스 URL: <!-- TODO -->
-- 배포 커밋: <!-- TODO: 최종 커밋 SHA -->
 
 ## 데이터 출처
-
-<!-- TODO: 사용한 공개 데이터셋 이름, 링크, 이용 조건(라이선스) -->
-
+• Data Source: RSNA Pneumonia Detection Challenge (RSNA / NIH Clinical Center)
+• License / Terms: Non-commercial research and educational use only (Subject to RSNA & Kaggle Competition Terms of Use)
 - 실제 환자정보와 비공개 병원 자료는 사용하지 않습니다.
 - 모든 케이스는 교육용 모의 케이스입니다.
+
+## 모델 출처
+• OpenCXR
+• Copyright Diagnostic Image Analysis Group (DIAG), Radboud University Medical Center
+Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+Repository: https://github.com/DIAGNijmegen/opencxr
 
 ## 지원 범위와 한계
 
