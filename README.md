@@ -59,7 +59,11 @@ uv sync
 ### 2. Firebase 설정
 
 1. Firebase 프로젝트를 만들고 **Authentication(이메일/비밀번호)** 과 **Cloud Firestore**를 켭니다.
-2. Firestore 보안 규칙: 앱 서버만 Admin SDK로 접근하므로 클라이언트 직접 접근은 모두 막습니다. <!-- TODO: 내보낸 DB 설정 파일 경로 -->
+2. Firestore 보안 규칙: 앱 서버만 Admin SDK로 접근하므로(Admin SDK는 규칙을 거치지 않음) 클라이언트 직접 접근은 모두 막습니다.
+   설정 파일은 `firebase_setting/`에 있습니다 (`firestore.rules`, `firestore.indexes.json`, `firebase.json`).
+   - 콘솔: Firestore Database → 규칙 탭에 `firebase_setting/firestore.rules` 내용을 붙여 넣고 게시
+   - 또는 CLI: `cd firebase_setting && firebase deploy --only firestore --project <프로젝트ID>`
+   - 복합 인덱스가 필요한 쿼리가 없어 `firestore.indexes.json`은 비어 있습니다.
 3. 프로젝트 설정 → 서비스 계정 → **새 비공개 키 생성**으로 서비스 계정 JSON을 받습니다.
 4. 프로젝트 설정 → 일반 → **웹 API 키**를 확인합니다.
 
