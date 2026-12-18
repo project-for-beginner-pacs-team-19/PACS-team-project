@@ -1,6 +1,6 @@
 """테스트용 메모리 Firestore. 실제 Firebase 없이 서비스 함수의 규칙을 검사하기 위한 최소 구현.
 
-지원: collection/document/하위 collection, get/set(merge)/update, where('==')/order_by/limit/stream,
+지원: collection/document/하위 collection, get/set(merge)/update/delete, where('==')/order_by/limit/stream,
       batch, transaction(쓰기를 모았다가 commit 때 반영 → 도중에 예외가 나면 아무것도 반영되지 않음),
       SERVER_TIMESTAMP / Increment / ArrayUnion
 """
@@ -62,6 +62,9 @@ class FakeDocRef:
         if self.path not in self._db.docs:
             raise ValueError(f"no document to update: {self.path}")
         self._db.docs[self.path] = _apply(self._db.docs[self.path], data, merge=True)
+
+    def delete(self):
+        self._db.docs.pop(self.path, None)
 
 
 class FakeCollection:
